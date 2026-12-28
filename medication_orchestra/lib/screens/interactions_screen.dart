@@ -116,6 +116,7 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
     // ── Step 2: Fetch fresh data from backend ─────────────────────────────────
     try {
       final token = await _getAuthToken();
+      final cacheEpoch = LocalCacheService.healthCacheEpoch;
       // profileId scopes the check to one patient. 'all' asks the backend to
       // check each patient separately (never mixing two people's medicines).
       final response = await _dio.get(
@@ -137,7 +138,7 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
           <Map<String, dynamic>>[];
 
       // ── Step 3: Persist fresh data to local cache (with the ledger) ───────
-      await LocalCacheService.showHealthCache();
+      await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
       await LocalCacheService.saveInteractions(
         pid,
         rawList as List<dynamic>? ?? [],

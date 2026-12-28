@@ -213,4 +213,56 @@ void main() {
     expect(screen.contains('/api/v1/households/current'), isTrue);
     expect(screen.contains('Approve'), isTrue);
   });
+
+  test('a permanently rejected replay does not block a later SOS', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+      clientEventId: 'evt-rejected',
+    );
+    await LocalCacheService.queueSos(
+      clientEventId: 'sos-after-reject',
+      patientName: 'Dad',
+    );
+    final sent = <String>[];
+    await LocalCacheService.replayPending((write) async {
+      final id = write['client_event_id'] as String;
+      if (id == 'evt-rejected') {
+        throw const PermanentWriteRejection();
+      }
+      sent.add(id);
+    });
+    expect(sent, ['sos-after-reject']);
+    final pending = await LocalCacheService.pendingWrites();
+    expect(pending, isEmpty);
+  });
+
+  test('a late successful fetch cannot unhide cache after a 403 hide', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.saveMedications(
+      'p1',
+      [
+        {'id': 'm1', 'brand_name': 'Dolo 650'},
+      ],
+    );
+    final started = LocalCacheService.healthCacheEpoch;
+    await LocalCacheService.hideHealthCache();
+    await LocalCacheService.showHealthCache(startedAtEpoch: started);
+    expect(LocalCacheService.healthCacheVisible, isFalse);
+    expect(await LocalCacheService.loadMedications('p1'), isEmpty);
+
+    final screens = [
+      File('lib/screens/medications_screen.dart').readAsStringSync(),
+      File('lib/screens/schedule_screen.dart').readAsStringSync(),
+      File('lib/screens/interactions_screen.dart').readAsStringSync(),
+    ];
+    for (final screen in screens) {
+      expect(screen.contains('healthCacheEpoch'), isTrue);
+      expect(screen.contains('startedAtEpoch'), isTrue);
+    }
+  });
 }

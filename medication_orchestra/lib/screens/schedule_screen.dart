@@ -85,6 +85,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     // ── Step 2: Fetch fresh schedule from backend ──────────────────────────
     try {
       final token    = await _getAuthToken();
+      final cacheEpoch = LocalCacheService.healthCacheEpoch;
       final response = await _dio.post(
         '${ApiConfig.baseUrl}/api/v1/schedule/generate',
         queryParameters: {'profile_id': pid},
@@ -106,7 +107,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
               : Map<String, dynamic>.from(schedules.first as Map));
 
       // ── Step 3: Persist fresh schedule to local cache ──────────────────
-      await LocalCacheService.showHealthCache();
+      await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
       await LocalCacheService.saveSchedule(pid, today, schedule);
 
       // The reminders are scheduled from the *verified* dose times the backend

@@ -1464,3 +1464,91 @@ def test_sos_inbox_does_not_stream_the_unfiltered_event_collection(
     response = caregiver_api.get("/api/v1/sos/inbox")
     assert response.status_code == 200
     assert other_calls["unfiltered"] == 0
+
+
+def test_sos_retry_finishes_receipts_when_the_first_attempt_stopped(
+    api, caregiver_api
+):
+    invite = _approve_caregiver(api, caregiver_api)
+    hid = invite["household_id"]
+    api.store.collection("sos_events").document("sos-partial").set({
+        "sos_id": "sos-partial",
+        "patient_id": api.user_id,
+        "household_id": hid,
+        "created_by": api.user_id,
+        "created_at": "2026-12-28T00:00:00",
+        "alert_id": "",
+        "patient_name": "Dad",
+        "location": None,
+        "client_event_id": "sos-partial-1",
+    })
+    retry = api.post("/api/v1/sos/alert", json={
+        "patient_name": "Dad",
+        "client_event_id": "sos-partial-1",
+    })
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["sos_id"] == "sos-partial"
+    stored = list(api.store.collection("sos_events").stream())
+    assert len(stored) == 1
+    receipt = (
+        api.store.collection("sos_events").document("sos-partial")
+        .collection("receipts").document(caregiver_api.user_id).get()
+    )
+    assert receipt.exists
+    inbox = caregiver_api.get("/api/v1/sos/inbox").json()
+    assert "sos-partial" in [row["sos_id"] for row in inbox["events"]]
+
+
+def test_deletion_clears_invites_the_user_accepted(api, caregiver_api):
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    accepted = caregiver_api.post(f"/api/v1/invites/{invite['invite_id']}/accept")
+    assert accepted.status_code == 200, accepted.text
+    deleted = caregiver_api.delete(
+        "/api/v1/users/data", params={"confirm": "DELETE_MY_DATA"}
+    )
+    assert deleted.status_code == 200, deleted.text
+    leftover = api.store.collection("invites").document(invite["invite_id"]).get()
+    data = leftover.to_dict() or {}
+    assert data.get("accepted_by") != caregiver_api.user_id
+    remaining_ids = [
+        doc.id
+        for doc in api.store.collection("invites").stream()
+        if (doc.to_dict() or {}).get("accepted_by") == caregiver_api.user_id
+    ]
+    assert remaining_ids == []
+
+
+def test_approval_does_not_recreate_a_deleted_membership(api, caregiver_api):
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    accepted = caregiver_api.post(f"/api/v1/invites/{invite['invite_id']}/accept")
+    assert accepted.status_code == 200, accepted.text
+    hid = invite["household_id"]
+    api.store.collection("households").document(hid) \
+        .collection("members").document(caregiver_api.user_id).delete()
+    approved = api.post(f"/api/v1/invites/{invite['invite_id']}/approve")
+    assert approved.status_code == 409, approved.text
+    member = api.store.collection("households").document(hid) \
+        .collection("members").document(caregiver_api.user_id).get()
+    assert not member.exists
+
+
+def test_current_household_matches_the_household_sos_uses(
+    api, caregiver_api
+):
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    accepted = caregiver_api.post(f"/api/v1/invites/{invite['invite_id']}/accept")
+    assert accepted.status_code == 200, accepted.text
+    approved = api.post(f"/api/v1/invites/{invite['invite_id']}/approve")
+    assert approved.status_code == 200, approved.text
+    created = caregiver_api.post("/api/v1/invites", json={"role": "caregiver"})
+    assert created.status_code == 200, created.text
+    current = caregiver_api.get("/api/v1/households/current")
+    assert current.status_code == 200, current.text
+    sos = caregiver_api.post("/api/v1/sos/alert", json={"patient_name": "Caregiver"})
+    assert sos.status_code == 200, sos.text
+    stored = (
+        caregiver_api.store.collection("sos_events")
+        .document(sos.json()["sos_id"]).get().to_dict() or {}
+    )
+    assert current.json()["household_id"] == stored.get("household_id")
+    assert current.json()["household_id"] == created.json()["household_id"]

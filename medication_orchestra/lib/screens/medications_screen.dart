@@ -57,6 +57,7 @@ class _MedicationsScreenState extends State<MedicationsScreen> {
     }
     try {
       final token = await _getAuthToken();
+      final cacheEpoch = LocalCacheService.healthCacheEpoch;
       final response = await _dio.get(
         '${ApiConfig.baseUrl}/api/v1/profiles/${widget.profileId}/medications',
         options: Options(
@@ -68,7 +69,7 @@ class _MedicationsScreenState extends State<MedicationsScreen> {
       final list = (data['medications'] as List<dynamic>? ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
-      await LocalCacheService.showHealthCache();
+      await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
       await LocalCacheService.saveMedications(widget.profileId, list);
       setState(() {
         _medications = list;

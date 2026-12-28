@@ -1209,8 +1209,18 @@ async def trigger_sos_alert(
         )
         if existing:
             stored = existing[0].to_dict() or {}
+            sos_id = stored.get("sos_id") or existing[0].id
+            if not stored.get("notify_finished"):
+                stored = _finish_sos_notifications(
+                    sos_id=sos_id,
+                    user_id=user_id,
+                    household_id=stored.get("household_id") or "",
+                    patient_name=stored.get("patient_name") or payload.patient_name,
+                    alert_id=stored.get("alert_id") or payload.alert_id or "",
+                    alert=alert,
+                )
             return {
-                "sos_id": stored.get("sos_id") or existing[0].id,
+                "sos_id": sos_id,
                 "alert_id": stored.get("alert_id") or "",
                 "location": stored.get("location"),
                 "linked_caregivers": stored.get("linked_caregivers", 0),
@@ -1218,7 +1228,7 @@ async def trigger_sos_alert(
                 "message": stored.get("message") or "SOS recorded.",
             }
     location_share = bool(settings.get("location_share"))
-    household_id = settings.get("household_id") or ""
+    household_id = _patient_household_id(user_id)
     if household_id:
         patient_doc = _household_patient_ref(household_id, user_id).get()
         if patient_doc.exists:
@@ -1245,22 +1255,55 @@ async def trigger_sos_alert(
         "client_event_id": payload.client_event_id or "",
     })
 
+    finished = _finish_sos_notifications(
+        sos_id=sos_id,
+        user_id=user_id,
+        household_id=household_id,
+        patient_name=payload.patient_name,
+        alert_id=payload.alert_id or "",
+        alert=alert,
+    )
+    return {
+        "sos_id": sos_id,
+        "alert_id": payload.alert_id or "",
+        "location": stored_location,
+        "linked_caregivers": finished.get("linked_caregivers", 0),
+        "skipped": finished.get("skipped") or [],
+        "message": finished.get("message") or "SOS recorded.",
+    }
+
+
+def _finish_sos_notifications(
+    *,
+    sos_id: str,
+    user_id: str,
+    household_id: str,
+    patient_name: str,
+    alert_id: str,
+    alert: dict,
+) -> dict:
+    """Write missing receipts and attempt FCM. Safe to call again on retry."""
     caregivers = _approved_caregivers(household_id, user_id)
     from services.notification_service import send_sos_alert
 
+    now = _now()
     recipients = []
     skipped = []
+    sos_ref = db.collection("sos_events").document(sos_id)
     for caregiver_uid in caregivers:
+        receipt_ref = sos_ref.collection("receipts").document(caregiver_uid)
+        already = receipt_ref.get().exists
         tokens = _device_tokens_for(caregiver_uid)
-        db.collection("sos_events").document(sos_id).collection("receipts").document(
-            caregiver_uid
-        ).set({
-            "caregiver_uid": caregiver_uid,
-            "ping_attempted_at": now.isoformat(),
-            "opened_at": None,
-        })
+        if not already:
+            receipt_ref.set({
+                "caregiver_uid": caregiver_uid,
+                "ping_attempted_at": now.isoformat(),
+                "opened_at": None,
+            })
         if not tokens:
             skipped.append({"member_id": caregiver_uid, "reason": "no_device_linked"})
+            continue
+        if already:
             continue
         for token in tokens:
             recipients.append({
@@ -1270,13 +1313,13 @@ async def trigger_sos_alert(
     if recipients:
         send_sos_alert(
             recipients=recipients,
-            patient_name=sanitize_text_input(payload.patient_name, max_length=80)
+            patient_name=sanitize_text_input(patient_name, max_length=80)
             or (alert.get("patient_name") or "A family member"),
             drug_a=alert.get("med_a_name", ""),
             drug_b=alert.get("med_b_name", ""),
             severity=alert.get("severity", "major"),
             explanation=alert.get("detail", "") or alert.get("explanation", ""),
-            interaction_id=payload.alert_id or sos_id,
+            interaction_id=alert_id or sos_id,
             sos_id=sos_id,
         )
 
@@ -1292,19 +1335,16 @@ async def trigger_sos_alert(
             f"SOS recorded for {len(caregivers)} linked caregiver(s). "
             "Open the inbox to confirm a caregiver has seen it."
         )
-    db.collection("sos_events").document(sos_id).set({
+    finished = {
         "linked_caregivers": len(caregivers),
         "skipped": skipped,
         "message": message,
-    }, merge=True)
-    return {
-        "sos_id": sos_id,
-        "alert_id": payload.alert_id or "",
-        "location": stored_location,
-        "linked_caregivers": len(caregivers),
-        "skipped": skipped,
-        "message": message,
+        "notify_finished": True,
     }
+    sos_ref.set(finished, merge=True)
+    stored = sos_ref.get().to_dict() or {}
+    stored.update(finished)
+    return stored
 
 
 def _approved_caregivers(household_id: str, patient_uid: str) -> list[str]:
@@ -1355,6 +1395,52 @@ def _user_household_ids(uid: str) -> list[str]:
     if current and current not in ids:
         ids.append(current)
     return ids
+
+
+def _active_household_id(uid: str) -> str:
+    """Household used for SOS and the family screen.
+
+    Dual membership stays an open decision. Prefer the stored household_id
+    when that membership is approved. If it is unset and exactly one approved
+    household exists, use that one. If several approved households exist and
+    none is stored as current, fail closed rather than picking the first.
+    """
+    data = _user_ref(uid).get().to_dict() or {}
+    current = data.get("household_id") or ""
+    if current and _member_status(current, uid) == "approved":
+        return current
+    approved = [
+        hid for hid in _user_household_ids(uid)
+        if _member_status(hid, uid) == "approved"
+    ]
+    if len(approved) == 1:
+        return approved[0]
+    return ""
+
+
+def _patient_household_id(uid: str) -> str:
+    """Household whose caregivers receive this account's own SOS.
+
+    A caregiver membership is not used here: that would file the caregiver's
+    SOS under the patient's household. Dual membership stays undecided, so
+    more than one approved patient household with no stored household_id
+    fails closed.
+    """
+    data = _user_ref(uid).get().to_dict() or {}
+    current = data.get("household_id") or ""
+    if (
+        current
+        and _member_status(current, uid) == "approved"
+        and _member_role(current, uid) == "patient"
+    ):
+        return current
+    approved = [
+        hid for hid in _user_household_ids(uid)
+        if _member_status(hid, uid) == "approved" and _member_role(hid, uid) == "patient"
+    ]
+    if len(approved) == 1:
+        return approved[0]
+    return ""
 
 
 def _remember_household(uid: str, household_id: str) -> None:
@@ -1598,11 +1684,7 @@ async def list_invites(user_id: str = Depends(verify_firebase_token)):
 @app.get("/api/v1/households/current")
 async def get_current_household(user_id: str = Depends(verify_firebase_token)):
     _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
-    household_id = ""
-    for hid in _user_household_ids(user_id):
-        if _member_status(hid, user_id) == "approved":
-            household_id = hid
-            break
+    household_id = _active_household_id(user_id)
     members = []
     if household_id:
         for doc in _household_ref(household_id).collection("members").stream():
@@ -1696,9 +1778,13 @@ async def approve_invite(
         raise HTTPException(409, "That invite has not been accepted yet.")
     household_id = data["household_id"]
     member = _member_ref(household_id, accepted_by).get()
-    member_status = str((member.to_dict() or {}).get("status") or "") if member.exists else ""
+    if not member.exists:
+        raise HTTPException(409, "That membership is not on file.")
+    member_status = str((member.to_dict() or {}).get("status") or "")
     if member_status == "revoked":
         raise HTTPException(409, "That membership was revoked.")
+    if member_status != "pending":
+        raise HTTPException(409, "That membership is not waiting for approval.")
     _member_ref(household_id, accepted_by).set({"status": "approved"}, merge=True)
     _invite_ref(invite_id).set({"status": "approved"}, merge=True)
     audit_service.record(
@@ -2308,6 +2394,9 @@ def _erase_everything(user_id: str) -> dict[str, int]:
     for invite in db.collection("invites").where("created_by", "==", user_id).stream():
         invite.reference.delete()
         invites_removed += 1
+    for invite in db.collection("invites").where("accepted_by", "==", user_id).stream():
+        invite.reference.set({"accepted_by": "", "status": "revoked"}, merge=True)
+        invites_removed += 1
     deleted["household_links"] = household_links
     deleted["invites"] = invites_removed
 
@@ -2350,6 +2439,7 @@ def _remaining_health_data(user_id: str) -> dict[str, int]:
     if household_left:
         left["household_links"] = household_left
     invites_left = len(list(db.collection("invites").where("created_by", "==", user_id).stream()))
+    invites_left += len(list(db.collection("invites").where("accepted_by", "==", user_id).stream()))
     if invites_left:
         left["invites"] = invites_left
     return left

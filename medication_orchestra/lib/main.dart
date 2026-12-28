@@ -90,31 +90,39 @@ class _HomeScreenState extends State<HomeScreen> {
       final token = await _getAuthToken();
       await LocalCacheService.replayPending((write) async {
         final kind = write['kind']?.toString() ?? '';
-        if (kind == 'sos') {
-          await _dio.post(
-            '${ApiConfig.baseUrl}/api/v1/sos/alert',
-            data: {
-              'alert_id': write['alert_id'] ?? '',
-              'patient_name': write['patient_name'] ?? '',
-              'client_event_id': write['client_event_id'] ?? '',
-            },
-            options: Options(headers: {'Authorization': 'Bearer $token'}),
-          );
-          return;
-        }
-        if (kind == 'dose_event') {
-          await _dio.post(
-            '${ApiConfig.baseUrl}/api/v1/dose-events',
-            data: {
-              'profile_id': write['profile_id'],
-              'med_id': write['med_id'],
-              'scheduled_date': write['scheduled_date'],
-              'scheduled_time': write['scheduled_time'],
-              'status': write['dose_status'],
-              'client_event_id': write['client_event_id'],
-            },
-            options: Options(headers: {'Authorization': 'Bearer $token'}),
-          );
+        try {
+          if (kind == 'sos') {
+            await _dio.post(
+              '${ApiConfig.baseUrl}/api/v1/sos/alert',
+              data: {
+                'alert_id': write['alert_id'] ?? '',
+                'patient_name': write['patient_name'] ?? '',
+                'client_event_id': write['client_event_id'] ?? '',
+              },
+              options: Options(headers: {'Authorization': 'Bearer $token'}),
+            );
+            return;
+          }
+          if (kind == 'dose_event') {
+            await _dio.post(
+              '${ApiConfig.baseUrl}/api/v1/dose-events',
+              data: {
+                'profile_id': write['profile_id'],
+                'med_id': write['med_id'],
+                'scheduled_date': write['scheduled_date'],
+                'scheduled_time': write['scheduled_time'],
+                'status': write['dose_status'],
+                'client_event_id': write['client_event_id'],
+              },
+              options: Options(headers: {'Authorization': 'Bearer $token'}),
+            );
+          }
+        } on DioException catch (e) {
+          final code = e.response?.statusCode ?? 0;
+          if (code >= 400 && code < 500 && code != 408 && code != 429) {
+            throw const PermanentWriteRejection();
+          }
+          rethrow;
         }
       });
     } catch (_) {

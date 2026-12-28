@@ -58,6 +58,7 @@ class LocalCacheService {
   static const _hiddenKey = 'health_cache_hidden';
 
   static bool healthCacheVisible = true;
+  static int healthCacheEpoch = 0;
 
   // ── Interactions ─────────────────────────────────────────────────────────────
 
@@ -318,26 +319,45 @@ class LocalCacheService {
     for (final write in pending) {
       final id = write['client_event_id'] as String? ?? '';
       if (id.isEmpty || acked.contains(id)) continue;
-      await send(write);
-      await acknowledgeWrite(id);
+      try {
+        await send(write);
+        await acknowledgeWrite(id);
+      } on PermanentWriteRejection {
+        await rejectWrite(id);
+      }
     }
+  }
+
+  static Future<void> rejectWrite(String clientEventId) async {
+    final pending = await pendingWrites();
+    pending.removeWhere((w) => w['client_event_id'] == clientEventId);
+    await _savePending(pending);
   }
 
   /// After the client learns of consent withdrawal or a revoke, cached health
   /// data is not shown. The next successful consent check can turn display back on.
   static Future<void> hideHealthCache() async {
     healthCacheVisible = false;
+    healthCacheEpoch += 1;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_hiddenKey, true);
     } catch (_) {}
   }
 
-  static Future<void> showHealthCache() async {
+  static Future<void> showHealthCache({int? startedAtEpoch}) async {
+    if (startedAtEpoch != null && startedAtEpoch != healthCacheEpoch) {
+      return;
+    }
     healthCacheVisible = true;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_hiddenKey, false);
     } catch (_) {}
   }
+}
+
+/// A queued write the backend permanently refused. Later writes still replay.
+class PermanentWriteRejection implements Exception {
+  const PermanentWriteRejection();
 }
