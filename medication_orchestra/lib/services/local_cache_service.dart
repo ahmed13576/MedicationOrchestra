@@ -352,7 +352,13 @@ class LocalCacheService {
     final pending = await pendingWrites();
     for (final write in pending) {
       final id = write['client_event_id'] as String? ?? '';
-      if (id.isEmpty || acked.contains(id)) continue;
+      if (id.isEmpty) continue;
+      // A later offline retry can re-queue an id that was already acknowledged.
+      // Skipping it without removing the write leaves that entry pending forever.
+      if (acked.contains(id)) {
+        await acknowledgeWrite(id);
+        continue;
+      }
       try {
         await send(write);
         await acknowledgeWrite(id);

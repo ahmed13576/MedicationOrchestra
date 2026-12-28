@@ -491,4 +491,70 @@ void main() {
     expect(find.text('Interactions'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
   });
+
+  test('a linked-patient schedule 403 does not hide own cache or cancel reminders', () {
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(schedule.contains('if (!widget.isCaregiverRead)'), isTrue);
+    expect(
+      schedule.contains(
+        'Linked patient records stay hidden until consent and membership are approved.',
+      ),
+      isTrue,
+    );
+    final caregiverBlock = schedule.split('if (e.response?.statusCode == 403)').last;
+    expect(
+      caregiverBlock.contains('if (!widget.isCaregiverRead)'),
+      isTrue,
+    );
+    expect(
+      caregiverBlock.indexOf('if (!widget.isCaregiverRead)'),
+      lessThan(caregiverBlock.indexOf('hideHealthCache')),
+    );
+    expect(
+      caregiverBlock.indexOf('if (!widget.isCaregiverRead)'),
+      lessThan(caregiverBlock.indexOf('cancelDoseReminders')),
+    );
+  });
+
+  test('replaying an already acknowledged dose id clears the queued write', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+      clientEventId: 'evt-acked-retry',
+    );
+    final sent = <String>[];
+    await LocalCacheService.replayPending((write) async {
+      sent.add(write['client_event_id'] as String);
+    });
+    expect(sent, ['evt-acked-retry']);
+    expect(await LocalCacheService.pendingWrites(), isEmpty);
+
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+      clientEventId: 'evt-acked-retry',
+    );
+    expect(await LocalCacheService.pendingWrites(), hasLength(1));
+
+    await LocalCacheService.replayPending((write) async {
+      sent.add(write['client_event_id'] as String);
+    });
+    expect(sent, ['evt-acked-retry']);
+    expect(await LocalCacheService.pendingWrites(), isEmpty);
+  });
+
+  test('a failed linked-patient load can be retried without recreating the screen', () {
+    final caregiver =
+        File('lib/screens/caregiver_home_screen.dart').readAsStringSync();
+    expect(caregiver.contains('if (id.isEmpty || id == _patientId) return;'), isFalse);
+    expect(caregiver.contains('caregiver_record_retry_button'), isTrue);
+    expect(caregiver.contains('_loadPatientRecords'), isTrue);
+  });
 }

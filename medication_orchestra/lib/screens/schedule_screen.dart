@@ -171,7 +171,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       }
 
       // ── Step 3: Persist fresh schedule to local cache ──────────────────
-      await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
+      // A linked-patient read must not unhide the signed-in patient's cache.
+      if (!widget.isCaregiverRead) {
+        await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
+      }
       await LocalCacheService.saveSchedule(pid, today, schedule);
 
       // The reminders are scheduled from the *verified* dose times the backend
@@ -193,13 +196,20 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     } on DioException catch (e) {
       final detail = e.response?.data?['detail']?.toString() ?? '';
       if (e.response?.statusCode == 403) {
-        await LocalCacheService.hideHealthCache();
-        await FcmService.cancelDoseReminders();
+        // A withdrawn linked-patient consent is not the signed-in patient's
+        // own revoke. Hiding the global cache or cancelling reminders here
+        // would erase that patient's medicines and dose alarms.
+        if (!widget.isCaregiverRead) {
+          await LocalCacheService.hideHealthCache();
+          await FcmService.cancelDoseReminders();
+        }
         if (mounted) {
           setState(() {
             _doseTimes = [];
             _scheduleStatus = '';
-            _error = 'Cached medicines and schedules are hidden until consent or membership is restored.';
+            _error = widget.isCaregiverRead
+                ? 'Linked patient records stay hidden until consent and membership are approved.'
+                : 'Cached medicines and schedules are hidden until consent or membership is restored.';
             _isLoading = false;
           });
         }

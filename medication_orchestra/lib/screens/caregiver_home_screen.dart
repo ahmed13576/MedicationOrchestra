@@ -242,7 +242,7 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
                 title: Text(name),
                 onTap: () {
                   Navigator.pop(ctx);
-                  if (id.isEmpty || id == _patientId) return;
+                  if (id.isEmpty) return;
                   setState(() {
                     _patientId = id;
                     _patientName = name;
@@ -382,7 +382,17 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
       scheduleBody: _error != null
           ? Padding(
               padding: const EdgeInsets.all(24),
-              child: Text(_error!, textAlign: TextAlign.center),
+              child: Column(
+                children: [
+                  Text(_error!, textAlign: TextAlign.center),
+                  const SizedBox(height: 16),
+                  ElevatedButton(
+                    key: const Key('caregiver_record_retry_button'),
+                    onPressed: hasLinkedPatient ? _loadPatientRecords : _loadPatients,
+                    child: const Text('Try Again'),
+                  ),
+                ],
+              ),
             )
           : hasLinkedPatient
               ? ScheduleScreen(
