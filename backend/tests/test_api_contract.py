@@ -7,6 +7,8 @@ cannot regress silently.
 
 from __future__ import annotations
 
+from services import consent_service
+
 # ---------------------------------------------------------------------------
 # Health & fail-loud behaviour
 # ---------------------------------------------------------------------------
@@ -518,7 +520,10 @@ def test_deletion_removes_health_data_and_keeps_the_audit_trail(api):
     })
     response = api.delete("/api/v1/users/data", params={"confirm": "DELETE_MY_DATA"})
     assert response.status_code == 200
-    assert api.get("/api/v1/profiles").json()["count"] == 0
+    remaining_profiles = list(
+        api.store.collection("users").document(api.user_id).collection("profiles").stream()
+    )
+    assert remaining_profiles == []
     # The record that a deletion happened must survive the deletion (DPDP
     # requires a demonstrable audit trail; it contains no health data).
     assert any(e["event"] == "data.deleted" for e in _audit_events(api))
@@ -544,6 +549,13 @@ def test_one_users_data_is_never_visible_to_another(api, store):
     })
 
     other = FakeFirestore()
+    other.collection("users").document(api.user_id).set({
+        "consent": {
+            "consent_version": "test-1",
+            "accepted": True,
+            "purposes": sorted(consent_service.SCOPES),
+        },
+    })
     original = main.db
     try:
         main.db = other
@@ -792,3 +804,94 @@ def test_the_audit_trail_survives_the_deletion(api):
     api.delete("/api/v1/users/data", params={"confirm": "DELETE_MY_DATA"})
     events = [e for e in _audit_events(api) if e["event"] == "data.deleted"]
     assert events and events[-1]["detail"]["complete"] is True
+
+
+def _assert_consent_required(response, scope="medication_review"):
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert detail["error"] == "consent_required"
+    assert detail["missing_scope"] == scope
+
+
+def test_profile_list_refused_without_consent(api):
+    _clear_consent(api)
+    response = api.get("/api/v1/profiles")
+    _assert_consent_required(response)
+
+
+def test_medications_list_refused_without_consent(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    _clear_consent(api)
+    response = api.get(f"/api/v1/profiles/{profile_id}/medications")
+    _assert_consent_required(response)
+
+
+def test_allergies_list_refused_without_consent(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    _clear_consent(api)
+    response = api.get(f"/api/v1/profiles/{profile_id}/allergies")
+    _assert_consent_required(response)
+
+
+def test_family_list_refused_without_consent(api):
+    _clear_consent(api)
+    response = api.get("/api/v1/family")
+    _assert_consent_required(response, "caregiver_sharing")
+
+
+def test_export_still_works_after_consent_withdrawal(api):
+    api.post("/api/v1/users/consent", json={
+        "consent_version": "1.0", "accepted": False, "purposes": [],
+    })
+    assert api.get("/api/v1/users/export").status_code == 200
+
+
+def test_deletion_route_still_reachable_after_consent_withdrawal(api):
+    api.post("/api/v1/users/consent", json={
+        "consent_version": "1.0", "accepted": False, "purposes": [],
+    })
+    response = api.delete("/api/v1/users/data", params={"confirm": "DELETE_MY_DATA"})
+    assert response.status_code == 200
+
+
+def test_remaining_health_writes_refused_without_consent(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    med_id = api.post("/api/v1/medications/manual", json={
+        "profile_id": profile_id, "brand_name": "Dolo 650", "dosage": "650mg",
+    }).json()["medication_id"]
+    allergy = api.post(
+        f"/api/v1/profiles/{profile_id}/allergies", json={"label": "ibuprofen"},
+    ).json()["allergy"]
+    family = api.post("/api/v1/family", json={"name": "Ravi", "fcm_token": "tok"}).json()
+    alerts = api.get("/api/v1/interactions").json().get("interactions") or []
+    alert_id = alerts[0]["id"] if alerts else "missing-alert"
+    _clear_consent(api)
+
+    _assert_consent_required(api.post("/api/v1/profiles", json={"name": "Mom"}))
+    _assert_consent_required(api.delete(f"/api/v1/profiles/{profile_id}"))
+    _assert_consent_required(api.post(
+        f"/api/v1/profiles/{profile_id}/meal-times",
+        json={"breakfast": "08:00", "lunch": "13:00", "dinner": "20:00"},
+    ))
+    _assert_consent_required(api.post(
+        f"/api/v1/profiles/{profile_id}/allergies", json={"label": "aspirin"},
+    ))
+    _assert_consent_required(api.delete(
+        f"/api/v1/profiles/{profile_id}/allergies/{allergy['id']}",
+    ))
+    _assert_consent_required(api.patch(
+        f"/api/v1/profiles/{profile_id}/medications/{med_id}",
+        json={"dosage": "500mg"},
+    ))
+    _assert_consent_required(api.post(
+        f"/api/v1/profiles/{profile_id}/medications/{med_id}/confirm-identity",
+    ))
+    _assert_consent_required(api.delete(
+        f"/api/v1/profiles/{profile_id}/medications/{med_id}",
+    ))
+    _assert_consent_required(api.post(f"/api/v1/interactions/{alert_id}/acknowledge"))
+    _assert_consent_required(api.delete(f"/api/v1/interactions/{alert_id}/acknowledge"))
+    _assert_consent_required(
+        api.delete(f"/api/v1/family/{family['member_id']}"),
+        "caregiver_sharing",
+    )

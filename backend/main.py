@@ -733,6 +733,7 @@ async def add_medication_manually(
 
 @app.get("/api/v1/profiles")
 async def list_profiles(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     profiles = await firestore_service.get_profiles(user_id)
     return {"profiles": profiles, "count": len(profiles)}
 
@@ -742,6 +743,7 @@ async def create_profile(
     payload: ProfilePayload,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     profile_id = str(uuid.uuid4())
     _profile_ref(user_id, profile_id).set({
         "profile_id": profile_id,
@@ -762,6 +764,7 @@ async def remove_profile(
     profile_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     await firestore_service.delete_profile(user_id, profile_id)
     audit_service.record(user_id, audit_service.EVENT_DELETION, profile_id=profile_id,
                          detail={"action": "profile_deleted"})
@@ -779,6 +782,7 @@ async def set_meal_times(
     Without this the scheduler reports a meal instruction as unmet; it never
     assumes a breakfast time.
     """
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if not _profile_ref(user_id, profile_id).get().exists:
         raise HTTPException(404, "Profile not found")
     meals = {
@@ -796,6 +800,7 @@ async def list_allergies(
     profile_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     entries = _profile_allergies(user_id, profile_id).get(profile_id, [])
     return {"allergies": entries, "count": len(entries)}
 
@@ -811,6 +816,7 @@ async def record_allergy(
     Stored with who recorded it and when, because it is the household's own
     record. The engine phrases every alert as "you recorded", never as fact.
     """
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if not _profile_ref(user_id, profile_id).get().exists:
         raise HTTPException(404, "Profile not found")
     allergy_id = str(uuid.uuid4())
@@ -834,6 +840,7 @@ async def remove_allergy(
     allergy_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     _allergies_ref(user_id, profile_id).document(allergy_id).delete()
     audit_service.record(user_id, audit_service.EVENT_DELETION, profile_id=profile_id,
                          detail={"action": "allergy_removed"})
@@ -845,6 +852,7 @@ async def list_medications(
     profile_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     meds = await firestore_service.get_medications_for_profile(user_id, profile_id)
     for item in meds:
         resolution = REGISTRY.resolve_medication(item.get("brand_name"), item.get("generic_name"))
@@ -865,6 +873,7 @@ async def edit_medication(
     payload: MedicationEditPayload,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     allowed = {"brand_name", "generic_name", "dosage", "frequency_raw",
                "frequency_english", "timing", "instruction", "notes", "status"}
     updates = _clean_fields(payload.model_dump(exclude_none=True), allowed)
@@ -890,6 +899,7 @@ async def confirm_medication_identity(
     stored against the record with who and when, and never treated as evidence
     about the drug itself.
     """
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     _guard(user_id, "confirm")
     await firestore_service.update_medication(user_id, profile_id, med_id, {
         "identity_confirmed": True,
@@ -909,7 +919,7 @@ async def remove_medication(
     med_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
-
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     await firestore_service.delete_medication(user_id, profile_id, med_id)
     firestore_service.touch_household_updated_at(user_id)
     audit_service.record(user_id, audit_service.EVENT_MEDICATION_DELETED,
@@ -974,6 +984,7 @@ async def acknowledge_interaction(
 ):
     """Acknowledge (dismiss) an alert. The acknowledgement now persists and is
     merged back into every subsequent check response."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if len(alert_id) > 200 or "/" in alert_id:
         raise HTTPException(400, "Invalid alert id")
     _user_ref(user_id).collection("acknowledged_interactions").document(alert_id).set({
@@ -990,6 +1001,7 @@ async def unacknowledge_interaction(
     alert_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if len(alert_id) > 200 or "/" in alert_id:
         raise HTTPException(400, "Invalid alert id")
     _user_ref(user_id).collection("acknowledged_interactions").document(alert_id).delete()
@@ -1091,6 +1103,7 @@ def _today() -> str:
 
 @app.get("/api/v1/family")
 async def list_family_members(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
     members = await firestore_service.get_family_members(user_id)
     for member in members:
         token = member.get("fcm_token") or ""
@@ -1131,6 +1144,7 @@ async def remove_family_member(
     member_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
     await firestore_service.delete_family_member(user_id, member_id)
     audit_service.record(user_id, audit_service.EVENT_FAMILY_CHANGED,
                          subject_id=member_id, detail={"action": "removed"})
