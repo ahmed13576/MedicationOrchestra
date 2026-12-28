@@ -88,7 +88,8 @@ Rules that stay in force:
 
 - The deterministic engine decides clinical findings. Gemini does not.
 - The client never sets `schedule_status` to `verified`.
-- `verified` is allowed only when every prescribed dose is present in the returned schedule, including times outside the five default slots.
+- `verified` is allowed only when every dose the engine must place today is present in the returned schedule, including times outside the five default slots.
+- A dose the engine is required to withhold is not a missing prescribed dose. Those doses stay named in `as_needed`, `blocked_medications`, `awaiting_confirmation`, or later taper steps. Allergy-blocked and unconfirmed medicines still keep the schedule from `verified`, as the current engine already does.
 - Two patients' medicines are never paired.
 - Coverage that is incomplete cannot render as a clean check.
 - The knowledge base on this tip is still marked `DEMONSTRATION SET - not clinician-reviewed`.
@@ -100,7 +101,7 @@ Rules that stay in force:
 - Auth uses Firebase ID token verification, already in `auth_service.py`.
 - Consent extends `_require_consent` to every health-data read and write named in Security.
 - Household membership uses invite, approval, and revoke. Family add stops taking a pasted `fcm_token`.
-- The clinical engine emits every assigned dose time, including non-default times. `verify_schedule` fails closed if any prescribed dose is missing.
+- The clinical engine emits every assigned dose time, including non-default times. `verify_schedule` fails closed if any dose the engine must place today is missing.
 - Dose events are append-only and idempotent.
 - Refill records store a remaining count per medicine.
 - The SOS inbox stores a durable record per linked caregiver. FCM carries the inbox id.
@@ -113,6 +114,7 @@ Rules that stay in force:
 - The cache stores the medicine list, today's schedule, and current warnings, each with a saved-at time and coverage block.
 - Pending writes store dose logs and SOS, each with a client event id.
 - Reminders stay planned on device from backend `dose_times`. The client does not invent missing times.
+- When a schedule becomes stale, the client cancels reminders planned from that schedule. Reminders resume only after a new backend schedule arrives.
 
 ### Existing pieces to keep
 
@@ -136,7 +138,7 @@ Proposed records:
 | `households/{household_id}/patients/{patient_id}` | display name, linked uid if the patient has a login, location_share default false | A patient record may exist before that person has a login. Who consents for that person is still open |
 | `households/{household_id}/patients/{patient_id}/medications/{med_id}` | brand, generic, dose, frequency, timing[], status | Timing may be any `HH:MM` |
 | `households/{household_id}/patients/{patient_id}/schedules/{date}` | dose_times, schedule_status, verification, coverage | Written only by the backend |
-| `households/{household_id}/patients/{patient_id}/dose_events/{event_id}` | med_id, scheduled_time, status `taken` or `skipped`, actor_uid, client_event_id, recorded_at | Append only |
+| `households/{household_id}/patients/{patient_id}/dose_events/{event_id}` | med_id, scheduled_date, scheduled_time, status `taken` or `skipped`, actor_uid, client_event_id, recorded_at | Append only. `scheduled_date` is the schedule day the dose belongs to, stored when the dose is logged |
 | `households/{household_id}/patients/{patient_id}/refills/{med_id}` | remaining_count, updated_by, updated_at | How the count is captured is still open |
 | `households/{household_id}/patients/{patient_id}/warnings` | current interaction payload | Same coverage rules as today |
 | `invites/{invite_id}` | household_id, role, created_by, status | No device token in the invite. `invite_id` is unguessable. Lifetime is still open |
@@ -144,12 +146,14 @@ Proposed records:
 | `sos_events/{sos_id}/receipts/{caregiver_uid}` | ping_attempted_at, opened_at | FCM success is not `opened_at` |
 | `device_index/{token_hash}` | uid | Written when that user registers their own device |
 
-The client generates `client_event_id` for each dose event. A second write with the same id returns the stored event and does not append a duplicate.
+The client generates `client_event_id` for each dose event. A second write with the same id returns the stored event and does not append a duplicate. An offline log sent after midnight keeps the `scheduled_date` recorded at log time. Whose timezone defines that date is still open.
+
+A dose the engine must place today is a fixed or current-taper dose that is not as-needed, not allergy-blocked, and not awaiting identity confirmation. Later taper steps stay in `tapers` and are not required in today's `dose_times`.
 
 Schedule status after the C-1 fix:
 
-- `verified` means every prescribed dose is present, no checked rule is violated, and the coverage rules already required by the engine still hold
-- `partial` means some prescribed doses are missing or unplaced, and the response names them
+- `verified` means every dose the engine must place today is present, no checked rule is violated, and the coverage rules already required by the engine still hold
+- `partial` means some of those doses are missing or unplaced, or a medicine is allergy-blocked or awaiting confirmation, and the response names them
 - `unsafe_conflict` means the verifier found a violated constraint
 
 The client shows `verified` only when the backend sent that status.
@@ -162,7 +166,7 @@ The client shows `verified` only when the backend sent that status.
 2. A signed-in user creates a household they belong to, or joins one by invite.
 3. The person whose records would be shared must approve the link. Until that approval, the caregiver cannot read patient records.
 4. A household can contain more than one patient. Checks stay per patient.
-5. After revoke, the next caregiver read is refused. Cached caregiver copies are not treated as current.
+5. After revoke, the next caregiver read is refused. Once the client learns of the revoke, it stops showing that patient's cached health data. While the caregiver is offline and has not yet learned of the revoke, the cache may still display with its age. The next failed membership check ends that display.
 
 ### Patient
 
@@ -178,7 +182,7 @@ The client shows `verified` only when the backend sent that status.
 ### Caregiver
 
 1. Accept an invite. Access still waits until the person whose records would be shared has approved the link.
-2. Open a linked patient's list, schedule, warnings, adherence, and refill state.
+2. Open a linked patient's list, schedule, warnings, adherence, and refill state. Each of those reads requires approved membership and the patient's `caregiver_sharing` scope.
 3. A caregiver cannot silently edit a patient list unless the patient granted that edit. Other caregiver write tiers are still open. Until those tiers are decided, a caregiver cannot log a dose, change a refill count, or trigger SOS for the patient.
 4. Receive an SOS ping, then open the SOS inbox. The inbox row is the record. A missing push does not mean the SOS failed to record.
 
@@ -193,18 +197,18 @@ Linking uses invite and approval. The caregiver never pastes an FCM token. Each 
 - Unknown household, patient, or invite returns 404.
 - Caregiver list edit without grant returns 403. The list stays unchanged.
 - Invite already used or revoked returns 409.
-- A schedule with a missing prescribed dose returns `partial`. The backend does not return `verified`. The client shows the missing doses. `unsafe_conflict` is reserved for a violated constraint.
+- A schedule missing a dose the engine must place today returns `partial`. The backend does not return `verified`. The client shows the missing doses. `unsafe_conflict` is reserved for a violated constraint. As-needed medicines, later taper steps, allergy-blocked medicines, and unconfirmed identities are not missing prescribed doses.
 - Verifier disagreement returns `unsafe_conflict`. The client does not offer a verified tick.
 - Duplicate `client_event_id` returns 200 with the original event.
 - SOS with no linked caregiver still stores the SOS row if the write reached the backend. The patient view says no caregiver is linked. The API does not claim a push was sent.
 - FCM failure leaves the inbox row in place. The receipt stays unopened. The API does not say delivered.
 - An offline write is stored locally as pending. The UI labels it pending. Server safety stays pending until the write completes.
 - An offline SOS is not recorded on the server and is not delivered until reconnect. The patient view says the SOS is pending, not sent.
-- After consent withdrawal, the next health-data read is refused. Cached medicine lists, schedules, and warnings are not shown as current.
+- After consent withdrawal, the next health-data read is refused. Once the client learns of the withdrawal, cached medicine lists, schedules, and warnings are not shown. While the device is offline and has not yet learned of the withdrawal, the cache may still display with its age. The next failed consent check ends that display.
 - Export and deletion of the signed-in account's own data stay available after withdrawal. Those two routes are data-subject rights, not clinical processing.
 - An unloadable knowledge base makes the service refuse to start, as today.
 
-Fail closed on C-1. If a prescribed dose is absent from `dose_times`, including a dose at `07:00` or `19:00`, the backend must not return `verified`.
+Fail closed on C-1. If a dose the engine must place today is absent from `dose_times`, including a dose at `07:00` or `19:00`, the backend must not return `verified`.
 
 ## Offline conflicts
 
@@ -225,9 +229,9 @@ On reconnect the client sends queued writes in recorded order. The backend appli
 
 Conflict rules:
 
-- Two dose logs for the same medicine and scheduled time stay as two events if the client ids differ. Adherence history shows both. The later event does not delete the earlier one.
+- Two dose logs for the same medicine, `scheduled_date`, and scheduled time stay as two events if the client ids differ. Adherence history shows both. The later event does not delete the earlier one.
 - Medicine-list edits need the network. They are not part of the offline write queue.
-- A schedule generated before a list change is stale. After reconnect the client fetches a new backend schedule. Until that fetch succeeds, the UI keeps the stale label and does not call the schedule verified for the new list.
+- A schedule is stale after a change to any input the engine uses, including the medicine list, a recorded allergy, meal times, or identity confirmation. After reconnect the client fetches a new backend schedule. Until that fetch succeeds, the UI keeps the stale label, does not call the schedule verified, and does not keep reminders from the stale `dose_times`.
 - SOS queued offline is sent on reconnect. The inbox row is created when the backend accepts it. FCM is attempted after that write.
 - Server safety stays pending until queued dose logs and SOS writes complete. The client does not treat a pending write as a completed safety check.
 
@@ -241,8 +245,10 @@ Safety and C-1:
 
 - After the fix, OD `07:00` appears in `dose_times`. If the engine cannot place that dose, the status is `partial` and the response names the dose. Empty `dose_times` plus `verified` fails the test.
 - BD `07:00` and `19:00` follow the same rule for both doses.
-- `verify_schedule` fails when a prescribed dose is absent, even if no interaction gap is violated.
+- `verify_schedule` fails when a dose the engine must place today is absent, even if no interaction gap is violated.
+- An as-needed medicine, a later taper step, an allergy-blocked medicine, and an unconfirmed identity are absent from `dose_times` without being treated as a C-1 missing dose. Allergy-blocked and unconfirmed medicines still keep the schedule from `verified`.
 - A Flutter widget or unit test checks that the client never writes `verified` itself and displays the backend status.
+- After a list change, allergy change, meal-time change, or identity confirmation, reminders from the previous `dose_times` are cancelled until a new backend schedule arrives.
 
 Privacy:
 
@@ -255,6 +261,7 @@ Privacy:
 Household records:
 
 - Dose event replay with the same `client_event_id` does not create a second row.
+- A dose logged offline and sent after midnight stays on the `scheduled_date` recorded at log time.
 - Adherence history is derived from the event log.
 - Two patients in one household never share an interaction pair.
 - Refill count updates are audited.
@@ -262,6 +269,7 @@ Household records:
 Caregivers and SOS:
 
 - Invite without approval cannot read the patient list.
+- A caregiver read of another person's list, schedule, warnings, adherence, or refill state without the patient's `caregiver_sharing` scope returns 403.
 - Caregiver list edit without grant is refused.
 - Until caregiver write tiers are decided, caregiver dose log, refill edit, and SOS for the patient are refused.
 - Family add rejects a pasted `fcm_token` as the linking method.
@@ -275,7 +283,8 @@ Offline:
 - Queued dose log stays pending until the backend ack.
 - Queued SOS stays pending and unsent until the backend ack.
 - Reconnect replay is idempotent.
-- After consent withdrawal, cached health data is not shown as current.
+- After consent withdrawal, cached health data is not shown once the client learns of the withdrawal.
+- After revoke, cached caregiver copies of that patient's health data are not shown once the client learns of the revoke.
 
 This environment did not run Flutter. Client tests belong in CI on the implementation branch. Real FCM still needs a device check.
 
@@ -292,7 +301,7 @@ This environment did not run Flutter. Client tests belong in CI on the implement
 - Audit membership changes, consent, dose events, refill edits, SOS create, and SOS open.
 - Images stay processed and discarded, as today.
 
-Consent scopes on this tip are `medication_review`, `photo_storage`, `caregiver_sharing`, and `sos_contacts`. Household reads of another person's list need `caregiver_sharing` on the patient side, or a recorded dependent-consent decision. That dependent decision is still open.
+Consent scopes on this tip are `medication_review`, `photo_storage`, `caregiver_sharing`, and `sos_contacts`. Household reads of another person's list, schedule, warnings, adherence, and refill state need `caregiver_sharing` on the patient side, or a recorded dependent-consent decision. That dependent decision is still open.
 
 Until who consents for a dependent is decided, a caregiver on another account cannot read or write a patient record that has no linked login. Patient records that already exist under the signed-in account stay on that account. This spec does not invent a dependent-consent default.
 
