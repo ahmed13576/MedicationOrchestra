@@ -96,10 +96,25 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     return 'dev-token';
   }
 
+  void _clearDisplayedSchedule() {
+    _doseTimes = [];
+    _safetyNotes = [];
+    _unscheduled = [];
+    _scheduleStatus = '';
+    _interactionCount = 0;
+    _cachedAt = null;
+    _loadedFromLocal = false;
+  }
+
   Future<void> _generateSchedule() async {
     setState(() {
       _isLoading = true;
       _error = null;
+      // A linked-patient retry must not keep showing the last authorized
+      // timetable while the next live read is still in flight.
+      if (widget.isCaregiverRead) {
+        _clearDisplayedSchedule();
+      }
     });
 
     final pid   = widget.profileId;
@@ -223,8 +238,11 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         }
         return;
       }
-      if (mounted && localSchedule == null) {
+      if (mounted && (widget.isCaregiverRead || localSchedule == null)) {
         setState(() {
+          if (widget.isCaregiverRead) {
+            _clearDisplayedSchedule();
+          }
           _error = (detail.contains('RESOURCE_EXHAUSTED') ||
                   detail.contains('429') ||
                   e.response?.statusCode == 429)
@@ -239,8 +257,11 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       }
       debugPrint('[Schedule] Network error, using local cache: $e');
     } catch (e) {
-      if (mounted && localSchedule == null) {
+      if (mounted && (widget.isCaregiverRead || localSchedule == null)) {
         setState(() {
+          if (widget.isCaregiverRead) {
+            _clearDisplayedSchedule();
+          }
           _error     = 'Unexpected error: $e';
           _isLoading = false;
         });

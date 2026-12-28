@@ -599,4 +599,22 @@ void main() {
       isTrue,
     );
   });
+
+  test('a failed linked-patient retry does not redisplay the previous timetable', () {
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(schedule.contains('_clearDisplayedSchedule'), isTrue);
+    expect(
+      schedule.contains('if (widget.isCaregiverRead) {\n        _clearDisplayedSchedule();'),
+      isTrue,
+    );
+    expect(
+      schedule.contains('widget.isCaregiverRead || localSchedule == null'),
+      isTrue,
+    );
+    final generate = schedule.split('Future<void> _generateSchedule()').last;
+    expect(
+      generate.indexOf('_clearDisplayedSchedule'),
+      lessThan(generate.indexOf('loadSchedule')),
+    );
+  });
 }
