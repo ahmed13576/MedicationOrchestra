@@ -1155,6 +1155,7 @@ def build_schedule(
     as_needed: list[dict] = []
     tapers: list[dict] = []
     schedule_kind_notes: list[str] = []
+    required_doses: list[dict] = []
 
     for med in active:
         med_id = med.get("id") or med.get("brand_name", "")
@@ -1202,6 +1203,11 @@ def build_schedule(
         doses, preferred = _doses_per_day(med)
         if doses == 0:
             continue
+        required_doses.append({
+            "med_id": med.get("id", ""),
+            "med_name": med.get("brand_name", ""),
+            "dose_count": doses,
+        })
         placed: list[str] = []
 
         for dose_index in range(doses):
@@ -1275,8 +1281,13 @@ def build_schedule(
                 preferred[0] if preferred else "",
             )
 
+    assigned_times = sorted({
+        slot
+        for times in assignments.values()
+        for slot in times
+    })
     dose_times = []
-    for slot_time in DEFAULT_SLOT_TIMES:
+    for slot_time in assigned_times:
         meds_here = [
             m for m in active
             if slot_time in assignments.get(m.get("id") or m.get("brand_name", ""), [])
@@ -1308,6 +1319,19 @@ def build_schedule(
                 for m in meds_here
             ],
         })
+
+    placed_counts: dict[str, int] = {}
+    for slot in dose_times:
+        for entry in slot["medications"]:
+            mid = entry.get("med_id", "")
+            placed_counts[mid] = placed_counts.get(mid, 0) + 1
+    for required in required_doses:
+        mid = required.get("med_id", "")
+        needed = int(required.get("dose_count") or 0)
+        if placed_counts.get(mid, 0) < needed:
+            _record_unscheduled(
+                unscheduled, mid, required.get("med_name", ""), 1, "",
+            )
 
     # Any medicine whose ingredients are unknown can never be declared safe in a
     # slot, so it is placed last and flagged rather than silently co-located.
@@ -1348,9 +1372,10 @@ def build_schedule(
         # "unsafe_conflict"- the independent verifier found a violated constraint
         "schedule_status": (
             "partial"
-            if (conflicts or awaiting_confirmation or blocked_medications)
+            if (conflicts or awaiting_confirmation or blocked_medications or unscheduled)
             else "verified"
         ),
+        "required_doses": required_doses,
         "generated_by": "deterministic_solver",
         "knowledge_base": registry.versions,
         "review_status": registry.review_status,
@@ -1382,27 +1407,7 @@ def build_schedule(
         # Anything the engine had to assume about a dosing pattern.
         "schedule_kind_notes": schedule_kind_notes,
     }
-    verification = verify_schedule(schedule, patient_alerts)
-    schedule["verification"] = verification
-    if verification["violations"]:
-        # The verifier is independent of the builder: if it disagrees, the
-        # schedule is not safe to present as verified, whatever the builder thought.
-        logger.error(
-            "Schedule verification FAILED for profile %s: %s",
-            profile_id, verification["violations"],
-        )
-        schedule["schedule_status"] = "unsafe_conflict"
-        schedule["conflicts"] = list(schedule["conflicts"]) + [
-            {
-                "alert_id": v.get("alert_id", ""),
-                "severity": "major",
-                "required_gap_hours": v.get("required_gap_hours", 0),
-                "medications": [],
-                "reason": v.get("reason", "verification_failed"),
-                "message": v.get("message", "This schedule could not be verified as safe."),
-            }
-            for v in verification["violations"]
-        ]
+    apply_verification_status(schedule, patient_alerts)
     return schedule
 
 
@@ -1580,6 +1585,63 @@ def _safety_notes(
     return notes, conflicts
 
 
+MISSING_REQUIRED_DOSE = "required_dose_absent"
+
+
+def apply_verification_status(schedule: dict, alerts: list[dict]) -> dict:
+    """Apply the independent verifier to a finished schedule payload.
+
+    A missing required dose stays `partial`. `unsafe_conflict` is reserved for a
+    violated constraint. The verifier reads `required_doses` and `dose_times`
+    from the payload `build_schedule` emits.
+    """
+    verification = verify_schedule(schedule, alerts)
+    schedule["verification"] = verification
+    missing = [
+        v for v in verification["violations"]
+        if v.get("reason") == MISSING_REQUIRED_DOSE
+    ]
+    constraints = [
+        v for v in verification["violations"]
+        if v.get("reason") != MISSING_REQUIRED_DOSE
+    ]
+    if missing:
+        unscheduled = list(schedule.get("unscheduled") or [])
+        named = {item.get("med_id") for item in unscheduled}
+        for violation in missing:
+            med_id = violation.get("med_id", "")
+            if med_id and med_id not in named:
+                unscheduled.append({
+                    "med_id": med_id,
+                    "med_name": violation.get("med_name", ""),
+                    "reason": MISSING_REQUIRED_DOSE,
+                    "dose_index": 1,
+                    "preferred_time": "",
+                })
+                named.add(med_id)
+        schedule["unscheduled"] = unscheduled
+        if schedule.get("schedule_status") != "unsafe_conflict":
+            schedule["schedule_status"] = "partial"
+    if constraints:
+        logger.error(
+            "Schedule verification FAILED for profile %s: %s",
+            schedule.get("profile_id", ""), constraints,
+        )
+        schedule["schedule_status"] = "unsafe_conflict"
+        schedule["conflicts"] = list(schedule.get("conflicts") or []) + [
+            {
+                "alert_id": v.get("alert_id", ""),
+                "severity": "major",
+                "required_gap_hours": v.get("required_gap_hours", 0),
+                "medications": [],
+                "reason": v.get("reason", "verification_failed"),
+                "message": v.get("message", "This schedule could not be verified as safe."),
+            }
+            for v in constraints
+        ]
+    return schedule
+
+
 def verify_schedule(schedule: dict, alerts: list[dict]) -> dict:
     """Independently re-check a schedule. This is the gate before persistence.
 
@@ -1598,6 +1660,29 @@ def verify_schedule(schedule: dict, alerts: list[dict]) -> dict:
     slot_ids = {dt["time"]: [m.get("med_id", "") for m in dt.get("medications", [])]
                 for dt in dose_times}
     checked_rules: list[str] = []
+
+    required_doses = schedule.get("required_doses")
+    if required_doses is not None:
+        placed_counts: dict[str, int] = {}
+        for slot in dose_times:
+            for entry in slot.get("medications") or []:
+                med_id = entry.get("med_id", "")
+                placed_counts[med_id] = placed_counts.get(med_id, 0) + 1
+        for required in required_doses:
+            med_id = required.get("med_id", "")
+            needed = int(required.get("dose_count") or 0)
+            if needed > placed_counts.get(med_id, 0):
+                violations.append({
+                    "alert_id": "",
+                    "kind": "missing_dose",
+                    "reason": MISSING_REQUIRED_DOSE,
+                    "med_id": med_id,
+                    "med_name": required.get("med_name", ""),
+                    "message": (
+                        f"A required dose of {required.get('med_name') or med_id} "
+                        "is absent from dose_times"
+                    ),
+                })
 
     for alert in alerts:
         ids = alert.get("med_ids") or []
