@@ -895,3 +895,135 @@ def test_remaining_health_writes_refused_without_consent(api):
         api.delete(f"/api/v1/family/{family['member_id']}"),
         "caregiver_sharing",
     )
+
+
+# ---------------------------------------------------------------------------
+# Task 4: dose logs, refills, adherence on the signed-in account
+# ---------------------------------------------------------------------------
+
+def test_dose_event_replay_is_idempotent(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    body = {
+        "profile_id": profile_id,
+        "med_id": "m1",
+        "scheduled_date": "2026-12-28",
+        "scheduled_time": "08:00",
+        "status": "taken",
+        "client_event_id": "evt-1",
+    }
+    first = api.post("/api/v1/dose-events", json=body)
+    second = api.post("/api/v1/dose-events", json=body)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["event_id"] == first.json()["event_id"]
+    assert second.json()["scheduled_date"] == "2026-12-28"
+
+
+def test_offline_dose_log_keeps_scheduled_date_after_midnight(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    body = {
+        "profile_id": profile_id,
+        "med_id": "m1",
+        "scheduled_date": "2026-12-28",
+        "scheduled_time": "22:00",
+        "status": "taken",
+        "client_event_id": "evt-midnight",
+    }
+    stored = api.post("/api/v1/dose-events", json=body).json()
+    replay = api.post("/api/v1/dose-events", json=body).json()
+    assert stored["scheduled_date"] == "2026-12-28"
+    assert replay["scheduled_date"] == "2026-12-28"
+
+
+def test_dose_event_requires_scheduled_date(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    response = api.post("/api/v1/dose-events", json={
+        "profile_id": profile_id,
+        "med_id": "m1",
+        "scheduled_time": "08:00",
+        "status": "taken",
+        "client_event_id": "evt-no-date",
+    })
+    assert response.status_code == 422
+
+
+def test_adherence_is_derived_from_the_dose_log(api):
+    dad = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    mom = api.post("/api/v1/profiles", json={"name": "Mom"}).json()["profile_id"]
+    api.post("/api/v1/dose-events", json={
+        "profile_id": dad, "med_id": "m1", "scheduled_date": "2026-12-28",
+        "scheduled_time": "08:00", "status": "taken", "client_event_id": "dad-1",
+    })
+    api.post("/api/v1/dose-events", json={
+        "profile_id": dad, "med_id": "m1", "scheduled_date": "2026-12-28",
+        "scheduled_time": "08:00", "status": "skipped", "client_event_id": "dad-2",
+    })
+    api.post("/api/v1/dose-events", json={
+        "profile_id": mom, "med_id": "m2", "scheduled_date": "2026-12-28",
+        "scheduled_time": "08:00", "status": "taken", "client_event_id": "mom-1",
+    })
+    dad_log = api.get(f"/api/v1/profiles/{dad}/adherence").json()
+    mom_log = api.get(f"/api/v1/profiles/{mom}/adherence").json()
+    assert dad_log["taken"] == 1
+    assert dad_log["skipped"] == 1
+    assert len(dad_log["events"]) == 2
+    assert {e["client_event_id"] for e in dad_log["events"]} == {"dad-1", "dad-2"}
+    assert mom_log["taken"] == 1
+    assert mom_log["skipped"] == 0
+    assert [e["client_event_id"] for e in mom_log["events"]] == ["mom-1"]
+
+
+def test_two_patients_never_share_an_interaction_pair_after_dose_logs(api):
+    dad, mom = _two_patients(api)
+    api.post("/api/v1/dose-events", json={
+        "profile_id": dad, "med_id": "warfarin", "scheduled_date": "2026-12-28",
+        "scheduled_time": "20:00", "status": "taken", "client_event_id": "pair-dad",
+    })
+    api.post("/api/v1/dose-events", json={
+        "profile_id": mom, "med_id": "brufen", "scheduled_date": "2026-12-28",
+        "scheduled_time": "20:00", "status": "taken", "client_event_id": "pair-mom",
+    })
+    household = api.get("/api/v1/interactions", params={"profile_id": "all"}).json()
+    assert household["interactions"] == []
+    dad_only = api.get("/api/v1/interactions", params={"profile_id": dad}).json()
+    assert all(
+        "Brufen" not in (a.get("med_a_name", "") + a.get("med_b_name", ""))
+        for a in dad_only["interactions"]
+    )
+
+
+def test_refill_update_is_audited(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    med_id = api.post("/api/v1/medications/manual", json={
+        "profile_id": profile_id, "brand_name": "Dolo 650", "dosage": "650mg",
+    }).json()["medication_id"]
+    response = api.put(
+        f"/api/v1/profiles/{profile_id}/medications/{med_id}/refill",
+        json={"remaining_count": 12},
+    )
+    assert response.status_code == 200
+    assert response.json()["remaining_count"] == 12
+    stored = api.get(
+        f"/api/v1/profiles/{profile_id}/medications/{med_id}/refill"
+    ).json()
+    assert stored["remaining_count"] == 12
+    events = [e for e in _audit_events(api) if e["event"] == "refill.updated"]
+    assert events
+    assert events[-1]["subject_id"] == med_id
+
+
+def test_dose_and_refill_routes_refused_without_consent(api):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    med_id = api.post("/api/v1/medications/manual", json={
+        "profile_id": profile_id, "brand_name": "Dolo 650", "dosage": "650mg",
+    }).json()["medication_id"]
+    _clear_consent(api)
+    _assert_consent_required(api.post("/api/v1/dose-events", json={
+        "profile_id": profile_id, "med_id": med_id, "scheduled_date": "2026-12-28",
+        "scheduled_time": "08:00", "status": "taken", "client_event_id": "no-consent",
+    }))
+    _assert_consent_required(api.get(f"/api/v1/profiles/{profile_id}/adherence"))
+    _assert_consent_required(api.put(
+        f"/api/v1/profiles/{profile_id}/medications/{med_id}/refill",
+        json={"remaining_count": 3},
+    ))

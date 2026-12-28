@@ -33,6 +33,10 @@ EVENT_FAMILY_CHANGED = "family.changed"
 EVENT_EXPORT = "data.exported"
 EVENT_DELETION = "data.deleted"
 EVENT_CONSENT = "consent.recorded"
+EVENT_DOSE_LOGGED = "dose.logged"
+EVENT_REFILL_UPDATED = "refill.updated"
+EVENT_MEMBERSHIP = "membership.changed"
+EVENT_SOS_OPENED = "sos.opened"
 
 
 def record(

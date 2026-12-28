@@ -271,6 +271,19 @@ class SosPayload(BaseModel):
     patient_name: str = Field(default="", max_length=80)
 
 
+class DoseEventPayload(BaseModel):
+    profile_id: str = Field(min_length=1, max_length=80)
+    med_id: str = Field(min_length=1, max_length=80)
+    scheduled_date: str = Field(min_length=10, max_length=10)
+    scheduled_time: str = Field(min_length=4, max_length=5)
+    status: str = Field(min_length=1, max_length=16)
+    client_event_id: str = Field(min_length=1, max_length=80)
+
+
+class RefillPayload(BaseModel):
+    remaining_count: int = Field(ge=0, le=10000)
+
+
 class SettingsPayload(BaseModel):
     sos_rate_limit_hours: int = Field(default=2, ge=1, le=24)
     language: str = Field(default="en", max_length=12)
@@ -1260,6 +1273,152 @@ async def trigger_sos_alert(
 
 
 # ---------------------------------------------------------------------------
+# Dose logs, refills, adherence (signed-in account)
+# ---------------------------------------------------------------------------
+
+_SCHEDULED_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SCHEDULED_TIME = re.compile(r"^\d{2}:\d{2}$")
+
+
+def _require_profile(user_id: str, profile_id: str) -> None:
+    if not _profile_ref(user_id, profile_id).get().exists:
+        raise HTTPException(404, "That profile is not on this account.")
+
+
+def _dose_events_ref(user_id: str, profile_id: str):
+    return _profile_ref(user_id, profile_id).collection("dose_events")
+
+
+def _refills_ref(user_id: str, profile_id: str):
+    return _profile_ref(user_id, profile_id).collection("refills")
+
+
+def _dose_event_body(data: dict) -> dict:
+    return {
+        "event_id": data.get("event_id"),
+        "profile_id": data.get("profile_id"),
+        "med_id": data.get("med_id"),
+        "scheduled_date": data.get("scheduled_date"),
+        "scheduled_time": data.get("scheduled_time"),
+        "status": data.get("status"),
+        "client_event_id": data.get("client_event_id"),
+        "actor_uid": data.get("actor_uid"),
+        "recorded_at": data.get("recorded_at"),
+    }
+
+
+@app.post("/api/v1/dose-events")
+async def log_dose_event(
+    payload: DoseEventPayload,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """Append a taken/skipped dose. Replay of the same client_event_id returns
+    the stored event, including the scheduled_date recorded at log time."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, payload.profile_id)
+    if payload.status not in {"taken", "skipped"}:
+        raise HTTPException(422, "status must be taken or skipped.")
+    if not _SCHEDULED_DATE.match(payload.scheduled_date):
+        raise HTTPException(422, "scheduled_date must be YYYY-MM-DD.")
+    if not _SCHEDULED_TIME.match(payload.scheduled_time):
+        raise HTTPException(422, "scheduled_time must be HH:MM.")
+
+    existing = list(
+        _dose_events_ref(user_id, payload.profile_id)
+        .where("client_event_id", "==", payload.client_event_id)
+        .stream()
+    )
+    if existing:
+        return _dose_event_body(existing[0].to_dict())
+
+    event_id = str(uuid.uuid4())
+    recorded_at = _now().isoformat()
+    data = {
+        "event_id": event_id,
+        "profile_id": payload.profile_id,
+        "med_id": payload.med_id,
+        "scheduled_date": payload.scheduled_date,
+        "scheduled_time": payload.scheduled_time,
+        "status": payload.status,
+        "client_event_id": payload.client_event_id,
+        "actor_uid": user_id,
+        "recorded_at": recorded_at,
+    }
+    _dose_events_ref(user_id, payload.profile_id).document(event_id).set(data)
+    audit_service.record(
+        user_id, audit_service.EVENT_DOSE_LOGGED, profile_id=payload.profile_id,
+        subject_id=event_id, detail={"status": payload.status,
+                                     "scheduled_date": payload.scheduled_date},
+    )
+    return _dose_event_body(data)
+
+
+@app.get("/api/v1/profiles/{profile_id}/adherence")
+async def get_adherence(
+    profile_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """Adherence is counted from the append-only dose log, never stored as a
+    separate score that could drift from the events."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, profile_id)
+    events = [
+        _dose_event_body(doc.to_dict() or {})
+        for doc in _dose_events_ref(user_id, profile_id).stream()
+    ]
+    events.sort(key=lambda e: (e.get("recorded_at") or "", e.get("event_id") or ""))
+    taken = sum(1 for e in events if e.get("status") == "taken")
+    skipped = sum(1 for e in events if e.get("status") == "skipped")
+    return {
+        "profile_id": profile_id,
+        "events": events,
+        "taken": taken,
+        "skipped": skipped,
+        "count": len(events),
+    }
+
+
+@app.put("/api/v1/profiles/{profile_id}/medications/{med_id}/refill")
+async def update_refill(
+    profile_id: str,
+    med_id: str,
+    payload: RefillPayload,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """Typed remaining count. Scan capture stays an open decision."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, profile_id)
+    if not _medications_ref(user_id, profile_id).document(med_id).get().exists:
+        raise HTTPException(404, "That medicine is not on this profile.")
+    data = {
+        "med_id": med_id,
+        "remaining_count": payload.remaining_count,
+        "updated_by": user_id,
+        "updated_at": _now().isoformat(),
+    }
+    _refills_ref(user_id, profile_id).document(med_id).set(data)
+    audit_service.record(
+        user_id, audit_service.EVENT_REFILL_UPDATED, profile_id=profile_id,
+        subject_id=med_id, detail={"remaining_count": payload.remaining_count},
+    )
+    return data
+
+
+@app.get("/api/v1/profiles/{profile_id}/medications/{med_id}/refill")
+async def get_refill(
+    profile_id: str,
+    med_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, profile_id)
+    doc = _refills_ref(user_id, profile_id).document(med_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "No refill count is on file for that medicine.")
+    return doc.to_dict()
+
+
+# ---------------------------------------------------------------------------
 # Settings, consent, privacy controls
 # ---------------------------------------------------------------------------
 
@@ -1407,7 +1566,7 @@ _USER_SUBCOLLECTIONS = (
 #: Subcollections hanging off users/{uid}/profiles/{pid}. Deleting the profile
 #: document does NOT delete these - in Firestore a subcollection outlives its
 #: parent document, so the medicines of a "deleted" household stayed readable.
-_PROFILE_SUBCOLLECTIONS = ("medications", "allergies")
+_PROFILE_SUBCOLLECTIONS = ("medications", "allergies", "dose_events", "refills")
 
 
 def _delete_all(collection_ref) -> int:
