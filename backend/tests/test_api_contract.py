@@ -1499,6 +1499,53 @@ def test_sos_retry_finishes_receipts_when_the_first_attempt_stopped(
     assert "sos-partial" in [row["sos_id"] for row in inbox["events"]]
 
 
+def test_sos_retry_pings_a_caregiver_whose_receipt_already_exists(
+    api, caregiver_api, monkeypatch
+):
+    invite = _approve_caregiver(api, caregiver_api)
+    hid = invite["household_id"]
+    caregiver_api.post("/api/v1/devices/register", json={
+        "fcm_token": "caregiver-device-retry", "platform": "android",
+    })
+    api.store.collection("sos_events").document("sos-unsent").set({
+        "sos_id": "sos-unsent",
+        "patient_id": api.user_id,
+        "household_id": hid,
+        "created_by": api.user_id,
+        "created_at": "2026-12-28T00:00:00",
+        "alert_id": "",
+        "patient_name": "Dad",
+        "location": None,
+        "client_event_id": "sos-unsent-1",
+    })
+    api.store.collection("sos_events").document("sos-unsent") \
+        .collection("receipts").document(caregiver_api.user_id).set({
+            "caregiver_uid": caregiver_api.user_id,
+            "ping_attempted_at": "2026-12-28T00:00:00",
+            "opened_at": None,
+        })
+    sent = []
+
+    def _record_send(*args, **kwargs):
+        sent.append(kwargs.get("sos_id") or (args[0] if args else None))
+        return "message-id"
+
+    import firebase_admin.messaging as messaging
+    monkeypatch.setattr(messaging, "send", _record_send)
+
+    retry = api.post("/api/v1/sos/alert", json={
+        "patient_name": "Dad",
+        "client_event_id": "sos-unsent-1",
+    })
+    assert retry.status_code == 200, retry.text
+    assert sent, "retry must ping a caregiver whose first push never went out"
+    stored = (
+        api.store.collection("sos_events").document("sos-unsent").get().to_dict()
+        or {}
+    )
+    assert stored.get("notify_finished") is True
+
+
 def test_deletion_clears_invites_the_user_accepted(api, caregiver_api):
     invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
     accepted = caregiver_api.post(f"/api/v1/invites/{invite['invite_id']}/accept")

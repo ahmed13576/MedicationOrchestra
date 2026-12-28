@@ -214,6 +214,34 @@ void main() {
     expect(screen.contains('Approve'), isTrue);
   });
 
+  test('replay keeps queued writes after a recoverable 401 or 403', () {
+    final source = File('lib/main.dart').readAsStringSync();
+    expect(source.contains('code == 401 || code == 403'), isTrue);
+    expect(
+      source.contains('code >= 400 && code < 500 && code != 408 && code != 429'),
+      isFalse,
+    );
+  });
+
+  test('a recoverable replay error keeps the queued write pending', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+      clientEventId: 'evt-auth',
+    );
+    try {
+      await LocalCacheService.replayPending((write) async {
+        throw Exception('401');
+      });
+    } catch (_) {}
+    final pending = await LocalCacheService.pendingWrites();
+    expect(pending.map((w) => w['client_event_id']), ['evt-auth']);
+  });
+
   test('a permanently rejected replay does not block a later SOS', () async {
     SharedPreferences.setMockInitialValues({});
     await LocalCacheService.queueDoseLog(

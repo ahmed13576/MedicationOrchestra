@@ -119,7 +119,12 @@ class _HomeScreenState extends State<HomeScreen> {
           }
         } on DioException catch (e) {
           final code = e.response?.statusCode ?? 0;
-          if (code >= 400 && code < 500 && code != 408 && code != 429) {
+          // 401/403 can succeed after sign-in or re-consent. 408/429 retry.
+          // Other 4xx stay permanent so a refused write cannot block a later SOS.
+          if (code == 401 || code == 403 || code == 408 || code == 429) {
+            rethrow;
+          }
+          if (code >= 400 && code < 500) {
             throw const PermanentWriteRejection();
           }
           rethrow;

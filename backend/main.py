@@ -1292,9 +1292,8 @@ def _finish_sos_notifications(
     sos_ref = db.collection("sos_events").document(sos_id)
     for caregiver_uid in caregivers:
         receipt_ref = sos_ref.collection("receipts").document(caregiver_uid)
-        already = receipt_ref.get().exists
         tokens = _device_tokens_for(caregiver_uid)
-        if not already:
+        if not receipt_ref.get().exists:
             receipt_ref.set({
                 "caregiver_uid": caregiver_uid,
                 "ping_attempted_at": now.isoformat(),
@@ -1303,8 +1302,8 @@ def _finish_sos_notifications(
         if not tokens:
             skipped.append({"member_id": caregiver_uid, "reason": "no_device_linked"})
             continue
-        if already:
-            continue
+        # A receipt is the inbox row, not proof the push was attempted.
+        # Retry while notify_finished is false must still ping this caregiver.
         for token in tokens:
             recipients.append({
                 "token": token, "name": caregiver_uid, "member_id": caregiver_uid,
