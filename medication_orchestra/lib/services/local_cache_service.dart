@@ -23,6 +23,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///
 /// All methods are static and async. Every call is wrapped in try/catch —
 /// a cache failure will never crash the app; it simply returns null.
+class CacheMiss {
+  final String scheduleStatus;
+  final List<dynamic> medications;
+
+  const CacheMiss({
+    this.scheduleStatus = '',
+    this.medications = const [],
+  });
+}
+
 class LocalCacheService {
   // ── Key helpers ──────────────────────────────────────────────────────────────
 
@@ -147,6 +157,8 @@ class LocalCacheService {
       return null;
     }
   }
+
+  static CacheMiss emptyMiss() => const CacheMiss();
 
   /// Returns when the schedule for [profileId] on [date] was last saved.
   static Future<DateTime?> loadScheduleCachedAt(

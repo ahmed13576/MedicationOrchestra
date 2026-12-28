@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../config/api_config.dart';
 import '../services/fcm_service.dart';
 import '../services/local_cache_service.dart';
+import '../services/schedule_status.dart';
 
 /// The daily dose timetable, produced by the deterministic solver in
 /// `backend/services/clinical_engine.py` (`POST /api/v1/schedule/generate`) and
@@ -79,6 +80,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final localTs       = await LocalCacheService.loadScheduleCachedAt(pid, today);
     if (localSchedule != null && mounted) {
       _applyScheduleData(localSchedule, cachedAt: localTs, fromLocal: true);
+      await FcmService.cancelDoseReminders();
     }
 
     // ── Step 2: Fetch fresh schedule from backend ──────────────────────────
@@ -150,12 +152,19 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   /// Ask the OS to remind the user at each verified dose time.
-  Future<void> _scheduleReminders(Map<String, dynamic> schedule) async {
+  Future<void> _scheduleReminders(
+    Map<String, dynamic> schedule, {
+    bool stale = false,
+  }) async {
     final doseTimes = (schedule['dose_times'] as List<dynamic>?)
             ?.map((e) => Map<String, dynamic>.from(e as Map))
             .toList() ??
         const <Map<String, dynamic>>[];
-    if (doseTimes.isEmpty) return;
+    if (!shouldPlanDoseReminders(stale: stale, doseTimes: doseTimes)) {
+      await FcmService.cancelDoseReminders();
+      if (mounted) setState(() => _remindersScheduled = 0);
+      return;
+    }
 
     try {
       final count = await FcmService.scheduleDailyDoses(doseTimes);
@@ -185,7 +194,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       _unscheduled      = rawUnscheduled
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
-      _scheduleStatus   = schedule['schedule_status']?.toString() ?? '';
+      _scheduleStatus   = scheduleStatusFromBackend(schedule);
       _interactionCount = interactionCount;
       _cachedAt         = cachedAt;
       _loadedFromLocal  = fromLocal;
