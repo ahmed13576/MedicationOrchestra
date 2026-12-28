@@ -23,6 +23,8 @@ These facts were checked on `a7b536c`. Flutter was not run in this environment. 
 - FCM send was treated as delivered. `notification_service.send_sos_alert` counts a successful `messaging.send` as `sent`, and the API message says "Alert delivered".
 - Offline cache was SharedPreferences for interactions and schedule only. `LocalCacheService` stores those two envelopes. It does not store the medicine list, and it has no pending-write queue.
 - The current account model is one Firebase user with nested profiles. Linked caregiver accounts do not exist yet.
+- `_today()` in `backend/main.py` uses the UTC date. The Flutter schedule cache key uses the device local date. Whose timezone defines "today" is still open.
+- SOS currently returns 409 when the account has no family contacts, and 409 when every contact is skipped.
 
 `HANDOFF.md` uses C-1 for iOS. In this spec, C-1 means the disappearing-dose bug above.
 
@@ -56,10 +58,12 @@ Caregiver and patient see different views of the same household records.
 
 Implement in this order. Do not start a later layer while an earlier layer still fails closed incorrectly.
 
-1. Safety and C-1, plus consent on reads and writes
-2. Household records, covering the med list, schedule, dose logs, warnings, refills, adherence, and multi-patient support
-3. Linked caregivers and SOS
+1. Safety and C-1, plus consent on health-data reads and writes for the signed-in account
+2. Household records for patients owned by that signed-in account, covering the med list, schedule, dose logs, warnings, refills, adherence, and multi-patient support
+3. Linked caregivers and SOS, including cross-account membership
 4. Offline cache and pending writes
+
+Layer 2 does not add a second Firebase login. Cross-account caregiver reads wait for layer 3.
 
 ## Architecture
 
@@ -130,12 +134,12 @@ Proposed records:
 | `households/{household_id}` | created_by | One household can hold several patients |
 | `households/{household_id}/members/{uid}` | role `patient` or `caregiver`, status | Invite starts as pending |
 | `households/{household_id}/patients/{patient_id}` | display name, linked uid if the patient has a login, location_share default false | A patient record may exist before that person has a login. Who consents for that person is still open |
-| `.../patients/{patient_id}/medications/{med_id}` | brand, generic, dose, frequency, timing[], status | Timing may be any `HH:MM` |
-| `.../patients/{patient_id}/schedules/{date}` | dose_times, schedule_status, verification, coverage | Written only by the backend |
-| `.../patients/{patient_id}/dose_events/{event_id}` | med_id, scheduled_time, status `taken` or `skipped`, actor_uid, client_event_id, recorded_at | Append only |
-| `.../patients/{patient_id}/refills/{med_id}` | remaining_count, updated_by, updated_at | How the count is captured is still open |
-| `.../patients/{patient_id}/warnings` | current interaction payload | Same coverage rules as today |
-| `invites/{invite_id}` | household_id, role, created_by, status | No device token in the invite. Lifetime is still open |
+| `households/{household_id}/patients/{patient_id}/medications/{med_id}` | brand, generic, dose, frequency, timing[], status | Timing may be any `HH:MM` |
+| `households/{household_id}/patients/{patient_id}/schedules/{date}` | dose_times, schedule_status, verification, coverage | Written only by the backend |
+| `households/{household_id}/patients/{patient_id}/dose_events/{event_id}` | med_id, scheduled_time, status `taken` or `skipped`, actor_uid, client_event_id, recorded_at | Append only |
+| `households/{household_id}/patients/{patient_id}/refills/{med_id}` | remaining_count, updated_by, updated_at | How the count is captured is still open |
+| `households/{household_id}/patients/{patient_id}/warnings` | current interaction payload | Same coverage rules as today |
+| `invites/{invite_id}` | household_id, role, created_by, status | No device token in the invite. `invite_id` is unguessable. Lifetime is still open |
 | `sos_events/{sos_id}` | patient_id, household_id, created_by, created_at, location or null | Inbox source of truth |
 | `sos_events/{sos_id}/receipts/{caregiver_uid}` | ping_attempted_at, opened_at | FCM success is not `opened_at` |
 | `device_index/{token_hash}` | uid | Written when that user registers their own device |
@@ -155,9 +159,10 @@ The client shows `verified` only when the backend sent that status.
 ### Sign-in and household
 
 1. Each person signs in with Firebase.
-2. A user creates a household or joins one by invite.
-3. The invitee approves the link. Until approval, the caregiver cannot read patient records.
+2. A signed-in user creates a household they belong to, or joins one by invite.
+3. The person whose records would be shared must approve the link. Until that approval, the caregiver cannot read patient records.
 4. A household can contain more than one patient. Checks stay per patient.
+5. After revoke, the next caregiver read is refused. Cached caregiver copies are not treated as current.
 
 ### Patient
 
@@ -172,9 +177,9 @@ The client shows `verified` only when the backend sent that status.
 
 ### Caregiver
 
-1. Accept an invite.
+1. Accept an invite. Access still waits until the person whose records would be shared has approved the link.
 2. Open a linked patient's list, schedule, warnings, adherence, and refill state.
-3. A caregiver cannot silently edit a patient list unless the patient granted that edit. Other caregiver write tiers are still open.
+3. A caregiver cannot silently edit a patient list unless the patient granted that edit. Other caregiver write tiers are still open. Until those tiers are decided, a caregiver cannot log a dose, change a refill count, or trigger SOS for the patient.
 4. Receive an SOS ping, then open the SOS inbox. The inbox row is the record. A missing push does not mean the SOS failed to record.
 
 ### Linking
@@ -188,12 +193,15 @@ Linking uses invite and approval. The caregiver never pastes an FCM token. Each 
 - Unknown household, patient, or invite returns 404.
 - Caregiver list edit without grant returns 403. The list stays unchanged.
 - Invite already used or revoked returns 409.
-- A schedule with a missing prescribed dose returns `partial` or `unsafe_conflict`. The backend does not return `verified`. The client shows the missing doses.
+- A schedule with a missing prescribed dose returns `partial`. The backend does not return `verified`. The client shows the missing doses. `unsafe_conflict` is reserved for a violated constraint.
 - Verifier disagreement returns `unsafe_conflict`. The client does not offer a verified tick.
 - Duplicate `client_event_id` returns 200 with the original event.
 - SOS with no linked caregiver still stores the SOS row if the write reached the backend. The patient view says no caregiver is linked. The API does not claim a push was sent.
 - FCM failure leaves the inbox row in place. The receipt stays unopened. The API does not say delivered.
 - An offline write is stored locally as pending. The UI labels it pending. Server safety stays pending until the write completes.
+- An offline SOS is not recorded on the server and is not delivered until reconnect. The patient view says the SOS is pending, not sent.
+- After consent withdrawal, the next health-data read is refused. Cached medicine lists, schedules, and warnings are not shown as current.
+- Export and deletion of the signed-in account's own data stay available after withdrawal. Those two routes are data-subject rights, not clinical processing.
 - An unloadable knowledge base makes the service refuse to start, as today.
 
 Fail closed on C-1. If a prescribed dose is absent from `dose_times`, including a dose at `07:00` or `19:00`, the backend must not return `verified`.
@@ -239,8 +247,10 @@ Safety and C-1:
 Privacy:
 
 - The four GET routes named in the measured baseline return 403 without consent.
-- Other health-data reads and writes also refuse without the matching scope.
-- Consent withdrawal blocks the next read.
+- These health-data handlers also refuse without the matching scope: profile create and delete, meal-time write, allergy write and delete, medication edit, identity confirm, medication delete, interaction acknowledge and un-acknowledge, family delete, SOS, schedule generate, scan, confirm, and manual add.
+- `GET /api/v1/users/export` and `DELETE /api/v1/users/data` stay available to the signed-in owner after withdrawal.
+- Consent withdrawal blocks the next health-data read.
+- A revoked membership cannot read the patient list.
 
 Household records:
 
@@ -253,6 +263,7 @@ Caregivers and SOS:
 
 - Invite without approval cannot read the patient list.
 - Caregiver list edit without grant is refused.
+- Until caregiver write tiers are decided, caregiver dose log, refill edit, and SOS for the patient are refused.
 - Family add rejects a pasted `fcm_token` as the linking method.
 - SOS without an interaction `alert_id` is accepted.
 - Successful `messaging.send` does not set inbox `opened_at`.
@@ -262,7 +273,9 @@ Offline:
 
 - Cache miss shows empty, not a verified schedule.
 - Queued dose log stays pending until the backend ack.
+- Queued SOS stays pending and unsent until the backend ack.
 - Reconnect replay is idempotent.
+- After consent withdrawal, cached health data is not shown as current.
 
 This environment did not run Flutter. Client tests belong in CI on the implementation branch. Real FCM still needs a device check.
 
@@ -280,6 +293,10 @@ This environment did not run Flutter. Client tests belong in CI on the implement
 - Images stay processed and discarded, as today.
 
 Consent scopes on this tip are `medication_review`, `photo_storage`, `caregiver_sharing`, and `sos_contacts`. Household reads of another person's list need `caregiver_sharing` on the patient side, or a recorded dependent-consent decision. That dependent decision is still open.
+
+Until who consents for a dependent is decided, a caregiver on another account cannot read or write a patient record that has no linked login. Patient records that already exist under the signed-in account stay on that account. This spec does not invent a dependent-consent default.
+
+Invite ids are unguessable. Guessing an invite id returns 404 and does not reveal household membership.
 
 ## GitHub repo page work for later
 
@@ -318,3 +335,6 @@ Also undecided, and left open so this spec does not invent them:
 - Whether one patient can belong to two households
 - Whose timezone defines "today" when caregiver and patient differ
 - Whether a refill count can come from a strip scan or only from typed entry
+- Whether one signed-in person can be both a patient and a caregiver in the same household
+- Whether a caregiver may log doses, edit refill counts, or trigger SOS for a patient
+- The role of the household creator. Until that is decided, layer 2 keeps the current single-account profiles.
