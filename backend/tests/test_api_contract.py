@@ -328,22 +328,47 @@ def test_sos_uses_the_alert_id_the_api_itself_issued(api):
     })
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["sent_to"] == 1
+    assert body["sos_id"]
     assert body["alert_id"] == alert_id
+    assert "delivered" not in body.get("message", "").lower()
 
 
-def test_sos_rejects_an_alert_that_does_not_exist(api):
-    """The old client posted a field the payload never contained; that must fail
-    loudly instead of silently doing nothing."""
+def test_sos_without_interaction_alert_id_is_accepted(api):
+    response = api.post("/api/v1/sos/alert", json={"patient_name": "Dad"})
+    assert response.status_code == 200
+    assert "delivered" not in response.json().get("message", "").lower()
+
+
+def test_sos_omits_location_unless_patient_enabled_share(api):
+    response = api.post("/api/v1/sos/alert", json={
+        "patient_name": "Dad",
+        "location": {"lat": 1, "lng": 2},
+    })
+    assert response.status_code == 200
+    assert response.json().get("location") in (None, {})
+
+
+def test_sos_with_no_linked_caregiver_stores_the_row(api):
+    response = api.post("/api/v1/sos/alert", json={"patient_name": "Dad"})
+    assert response.status_code == 200
+    assert response.json().get("sos_id")
+    assert "delivered" not in response.json().get("message", "").lower()
+    stored = api.store.collection("sos_events").document(response.json()["sos_id"]).get()
+    assert stored.exists
+
+
+def test_sos_accepts_an_unknown_alert_id_without_claiming_delivery(api):
+    """SOS is no longer tied to a current interaction finding."""
     api.post("/api/v1/family", json={"name": "Anita"})
     response = api.post("/api/v1/sos/alert", json={
         "alert_id": "a-fabricated-id", "patient_name": "Dad",
     })
-    assert response.status_code == 404
-    assert "no longer on file" in response.json()["detail"]
+    assert response.status_code == 200
+    assert response.json().get("sos_id")
+    assert "delivered" not in response.json().get("message", "").lower()
 
 
-def test_sos_requires_a_contact(api):
+def test_sos_with_no_contact_still_stores_the_row(api):
     profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
     for brand in ("Dolo 650", "Combiflam"):
         api.post("/api/v1/medications/manual", json={
@@ -351,14 +376,17 @@ def test_sos_requires_a_contact(api):
         })
     alert_id = api.get("/api/v1/interactions").json()["interactions"][0]["id"]
     response = api.post("/api/v1/sos/alert", json={"alert_id": alert_id})
-    assert response.status_code == 409
+    assert response.status_code == 200
+    assert response.json().get("sos_id")
 
 
-def test_sos_reports_a_contact_without_a_device_instead_of_pretending(api):
-    alert_id = _sos_setup(api, link_device=False)
-    response = api.post("/api/v1/sos/alert", json={"alert_id": alert_id})
-    assert response.status_code == 409
-    assert "no_device_linked" in response.json()["detail"]
+def test_sos_reports_a_caregiver_without_a_device_instead_of_pretending(api, caregiver_api):
+    _approve_caregiver(api, caregiver_api)
+    response = api.post("/api/v1/sos/alert", json={"patient_name": "Dad"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body.get("sos_id")
+    assert "delivered" not in body.get("message", "").lower()
 
 
 def test_sos_never_scans_other_users_devices(api, monkeypatch):
@@ -380,19 +408,48 @@ def test_sos_never_scans_other_users_devices(api, monkeypatch):
     assert calls["group"] == 0
 
 
-def test_sos_rate_limit_stops_a_repeat_within_the_window(api):
+def test_sos_repeat_still_stores_a_new_inbox_row(api):
     alert_id = _sos_setup(api)
-    assert api.post("/api/v1/sos/alert", json={"alert_id": alert_id}).status_code == 200
+    first = api.post("/api/v1/sos/alert", json={"alert_id": alert_id})
     second = api.post("/api/v1/sos/alert", json={"alert_id": alert_id})
-    assert second.status_code == 409
-    assert "rate_limited" in second.json()["detail"]
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["sos_id"] != second.json()["sos_id"]
 
 
-def test_sos_records_a_delivery_receipt(api):
+def test_sos_records_an_audit_row(api):
     alert_id = _sos_setup(api)
     api.post("/api/v1/sos/alert", json={"alert_id": alert_id})
     events = [e for e in _audit_events(api) if e["event"] == "sos.sent"]
     assert events, "an emergency alert must be recorded in the audit trail"
+
+
+def test_successful_fcm_send_does_not_set_inbox_opened_at(api, caregiver_api, monkeypatch):
+    _approve_caregiver(api, caregiver_api)
+    caregiver_api.post("/api/v1/devices/register", json={
+        "fcm_token": "caregiver-device-1", "platform": "android",
+    })
+    import firebase_admin.messaging as messaging
+
+    monkeypatch.setattr(messaging, "send", lambda *a, **k: "message-id")
+    response = api.post("/api/v1/sos/alert", json={"patient_name": "Dad"})
+    assert response.status_code == 200
+    sos_id = response.json()["sos_id"]
+    receipt = (
+        api.store.collection("sos_events").document(sos_id)
+        .collection("receipts").document(caregiver_api.user_id).get()
+    )
+    assert receipt.exists
+    data = receipt.to_dict() or {}
+    assert data.get("ping_attempted_at")
+    assert not data.get("opened_at")
+    opened = caregiver_api.post(f"/api/v1/sos/{sos_id}/open")
+    assert opened.status_code == 200
+    after = (
+        api.store.collection("sos_events").document(sos_id)
+        .collection("receipts").document(caregiver_api.user_id).get().to_dict()
+    )
+    assert after.get("opened_at")
 
 
 # ---------------------------------------------------------------------------

@@ -292,6 +292,7 @@ class SettingsPayload(BaseModel):
     sos_rate_limit_hours: int = Field(default=2, ge=1, le=24)
     language: str = Field(default="en", max_length=12)
     preferred_contact: str = Field(default="whatsapp", max_length=16)
+    location_share: bool = False
 
 
 class ConsentPayload(BaseModel):
@@ -1179,14 +1180,10 @@ async def trigger_sos_alert(
     payload: SosPayload,
     user_id: str = Depends(verify_firebase_token),
 ):
-    """Send an emergency alert for a real, persisted finding.
+    """Store an SOS inbox row, then ping approved linked caregivers.
 
-    Changes from the previous implementation:
-      * the alert id is validated against a document that actually exists;
-      * no cross-user collection-group query is performed;
-      * recipients are rate-limited on the *sender's* own record, so no other
-        user's document is ever written;
-      * the response is a delivery receipt, not a count.
+    The inbox row is the record. An FCM send is not proof of delivery, and a
+    missing caregiver does not drop the row.
     """
     _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
     if payload.patient_id and payload.patient_id != user_id:
@@ -1196,94 +1193,182 @@ async def trigger_sos_alert(
     _guard(user_id, "sos")
     _guard(user_id, "sos_outbound")
 
-    alert_doc = _user_ref(user_id).collection("alerts").document(payload.alert_id).get()
-    if not alert_doc.exists:
-        raise HTTPException(
-            404,
-            "That alert is no longer on file. Open the Interactions screen and try again - "
-            "SOS only works for findings currently shown in the app.",
-        )
-    alert = (alert_doc.to_dict() or {}).get("alert", {})
+    alert = {}
+    if payload.alert_id:
+        alert_doc = _user_ref(user_id).collection("alerts").document(payload.alert_id).get()
+        if alert_doc.exists:
+            alert = (alert_doc.to_dict() or {}).get("alert", {})
 
+    settings = (_user_ref(user_id).get().to_dict() or {})
+    location_share = bool(settings.get("location_share"))
+    household_id = settings.get("household_id") or ""
+    if household_id:
+        patient_doc = _household_patient_ref(household_id, user_id).get()
+        if patient_doc.exists:
+            location_share = bool((patient_doc.to_dict() or {}).get("location_share"))
+
+    stored_location = None
+    if location_share and isinstance(payload.location, dict):
+        stored_location = {
+            "lat": payload.location.get("lat"),
+            "lng": payload.location.get("lng"),
+        }
+
+    sos_id = str(uuid.uuid4())
+    now = _now()
+    db.collection("sos_events").document(sos_id).set({
+        "sos_id": sos_id,
+        "patient_id": user_id,
+        "household_id": household_id,
+        "created_by": user_id,
+        "created_at": now.isoformat(),
+        "alert_id": payload.alert_id or "",
+        "patient_name": sanitize_text_input(payload.patient_name, max_length=80),
+        "location": stored_location,
+    })
+
+    caregivers = _approved_caregivers(household_id, user_id)
     from services.notification_service import send_sos_alert
 
-    members = await firestore_service.get_family_members(user_id)
-    if not members:
-        raise HTTPException(
-            409,
-            "No family contacts yet. Add at least one contact before using SOS.",
-        )
-
-    settings = _user_ref(user_id).get()
-    rate_limit_hours = (
-        (settings.to_dict() or {}).get("sos_rate_limit_hours", 2) if settings.exists else 2
-    )
-    now = _now()
-
-    recipients, skipped = [], []
-    for member in members:
-        last = member.get("last_notified_at")
-        if last is not None and getattr(last, "tzinfo", None) is None:
-            last = last.replace(tzinfo=UTC)
-        if last is not None and (now - last).total_seconds() < rate_limit_hours * 3600:
-            skipped.append({"member_id": member.get("member_id"),
-                            "name": member.get("name"),
-                            "reason": "rate_limited"})
+    recipients = []
+    skipped = []
+    for caregiver_uid in caregivers:
+        tokens = _device_tokens_for(caregiver_uid)
+        db.collection("sos_events").document(sos_id).collection("receipts").document(
+            caregiver_uid
+        ).set({
+            "caregiver_uid": caregiver_uid,
+            "ping_attempted_at": now.isoformat(),
+            "opened_at": None,
+        })
+        if not tokens:
+            skipped.append({"member_id": caregiver_uid, "reason": "no_device_linked"})
             continue
-        token = (member.get("fcm_token") or "").strip()
-        if not token:
-            skipped.append({"member_id": member.get("member_id"),
-                            "name": member.get("name"),
-                            "reason": "no_device_linked"})
-            continue
-        recipients.append({"token": token, "name": member.get("name", ""),
-                           "member_id": member.get("member_id")})
+        for token in tokens:
+            recipients.append({
+                "token": token, "name": caregiver_uid, "member_id": caregiver_uid,
+            })
 
-    if not recipients:
-        raise HTTPException(
-            409,
-            "None of your family contacts could be reached right now "
-            f"({len(skipped)} skipped: "
-            + ", ".join(f"{s['name'] or s['member_id']} ({s['reason']})" for s in skipped)
-            + ").",
+    if recipients:
+        send_sos_alert(
+            recipients=recipients,
+            patient_name=sanitize_text_input(payload.patient_name, max_length=80)
+            or (alert.get("patient_name") or "A family member"),
+            drug_a=alert.get("med_a_name", ""),
+            drug_b=alert.get("med_b_name", ""),
+            severity=alert.get("severity", "major"),
+            explanation=alert.get("detail", "") or alert.get("explanation", ""),
+            interaction_id=payload.alert_id or sos_id,
+            sos_id=sos_id,
         )
-
-    receipt = send_sos_alert(
-        recipients=recipients,
-        patient_name=sanitize_text_input(payload.patient_name, max_length=80)
-        or (alert.get("patient_name") or "A family member"),
-        drug_a=alert.get("med_a_name", ""),
-        drug_b=alert.get("med_b_name", ""),
-        severity=alert.get("severity", "major"),
-        explanation=alert.get("detail", "") or alert.get("explanation", ""),
-        interaction_id=payload.alert_id,
-    )
-
-    # Record the attempt only for members we actually tried to notify.
-    for recipient in recipients:
-        try:
-            _user_ref(user_id).collection("family_members").document(
-                recipient["member_id"]
-            ).set({"last_notified_at": now}, merge=True)
-        except Exception as exc:
-            logger.warning("Could not stamp last_notified_at: %s", exc)
 
     audit_service.record(
-        user_id, audit_service.EVENT_SOS_SENT, subject_id=payload.alert_id,
-        detail={"sent": receipt["sent"], "failed": receipt["failed"],
+        user_id, audit_service.EVENT_SOS_SENT, subject_id=sos_id,
+        detail={"caregivers": len(caregivers), "pings_attempted": len(recipients),
                 "skipped": len(skipped)},
     )
+    if not caregivers:
+        message = "SOS recorded. No caregiver is linked."
+    else:
+        message = (
+            f"SOS recorded for {len(caregivers)} linked caregiver(s). "
+            "Open the inbox to confirm a caregiver has seen it."
+        )
     return {
-        "sent_to": receipt["sent"],
-        "failed": receipt["failed"],
+        "sos_id": sos_id,
+        "alert_id": payload.alert_id or "",
+        "location": stored_location,
+        "linked_caregivers": len(caregivers),
         "skipped": skipped,
-        "total_family_members": len(members),
-        "alert_id": payload.alert_id,
-        "message": (
-            f"Alert delivered to {receipt['sent']} of {len(members)} family contact(s)."
-            + (f" {len(skipped)} skipped." if skipped else "")
-        ),
+        "message": message,
     }
+
+
+def _approved_caregivers(household_id: str, patient_uid: str) -> list[str]:
+    if not household_id or not _household_ref(household_id).get().exists:
+        return []
+    out = []
+    for doc in _household_ref(household_id).collection("members").stream():
+        data = doc.to_dict() or {}
+        uid = data.get("uid") or doc.id
+        if uid == patient_uid:
+            continue
+        if data.get("status") == "approved" and data.get("role") == "caregiver":
+            out.append(uid)
+    return out
+
+
+def _device_tokens_for(uid: str) -> list[str]:
+    tokens = []
+    for doc in _user_ref(uid).collection("devices").stream():
+        token = ((doc.to_dict() or {}).get("token") or "").strip()
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _sos_visible_to(sos_id: str, uid: str) -> dict:
+    doc = db.collection("sos_events").document(sos_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That SOS is not on file.")
+    data = doc.to_dict() or {}
+    if data.get("created_by") == uid or data.get("patient_id") == uid:
+        return data
+    receipt = (
+        db.collection("sos_events").document(sos_id)
+        .collection("receipts").document(uid).get()
+    )
+    if receipt.exists:
+        household_id = data.get("household_id") or ""
+        if household_id and _member_status(household_id, uid) == "approved":
+            return data
+    raise HTTPException(404, "That SOS is not on file.")
+
+
+@app.get("/api/v1/sos/inbox")
+async def list_sos_inbox(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
+    rows = []
+    for doc in db.collection("sos_events").stream():
+        data = doc.to_dict() or {}
+        sos_id = data.get("sos_id") or doc.id
+        try:
+            _sos_visible_to(sos_id, user_id)
+        except HTTPException:
+            continue
+        receipt = (
+            db.collection("sos_events").document(sos_id)
+            .collection("receipts").document(user_id).get()
+        )
+        rows.append({
+            "sos_id": sos_id,
+            "patient_id": data.get("patient_id"),
+            "created_at": data.get("created_at"),
+            "location": data.get("location"),
+            "opened_at": (receipt.to_dict() or {}).get("opened_at") if receipt.exists else None,
+        })
+    return {"events": rows, "count": len(rows)}
+
+
+@app.post("/api/v1/sos/{sos_id}/open")
+async def open_sos_inbox_row(
+    sos_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
+    data = _sos_visible_to(sos_id, user_id)
+    opened_at = _now().isoformat()
+    receipt_ref = (
+        db.collection("sos_events").document(sos_id)
+        .collection("receipts").document(user_id)
+    )
+    if receipt_ref.get().exists:
+        receipt_ref.set({"opened_at": opened_at}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_SOS_OPENED, subject_id=sos_id,
+        detail={"patient_id": data.get("patient_id")},
+    )
+    return {"sos_id": sos_id, "opened_at": opened_at}
 
 
 # ---------------------------------------------------------------------------
@@ -1785,6 +1870,7 @@ async def get_user_settings(user_id: str = Depends(verify_firebase_token)):
         "sos_rate_limit_hours": data.get("sos_rate_limit_hours", 2),
         "language": data.get("language", "en"),
         "preferred_contact": data.get("preferred_contact", "whatsapp"),
+        "location_share": bool(data.get("location_share", False)),
         "consent": data.get("consent", {}),
         "supported_languages": SUPPORTED_LANGUAGES,
     }
@@ -1800,11 +1886,18 @@ async def update_user_settings(
         "sos_rate_limit_hours": payload.sos_rate_limit_hours,
         "language": language,
         "preferred_contact": payload.preferred_contact,
+        "location_share": payload.location_share,
     }, merge=True)
+    household_id = (_user_ref(user_id).get().to_dict() or {}).get("household_id")
+    if household_id:
+        _household_patient_ref(household_id, user_id).set(
+            {"location_share": payload.location_share}, merge=True
+        )
     return {
         "sos_rate_limit_hours": payload.sos_rate_limit_hours,
         "language": language,
         "preferred_contact": payload.preferred_contact,
+        "location_share": payload.location_share,
     }
 
 
@@ -1955,6 +2048,13 @@ def _erase_everything(user_id: str) -> dict[str, int]:
         index_removed += 1
     deleted["device_index"] = index_removed
 
+    sos_removed = 0
+    for doc in db.collection("sos_events").where("created_by", "==", user_id).stream():
+        _delete_all(doc.reference.collection("receipts"))
+        doc.reference.delete()
+        sos_removed += 1
+    deleted["sos_events"] = sos_removed
+
     # The user document itself keeps only the tombstone and the withdrawn
     # consent; every other field is health-adjacent settings and goes.
     _user_ref(user_id).set({
@@ -1979,6 +2079,9 @@ def _remaining_health_data(user_id: str) -> dict[str, int]:
     n = len(list(db.collection("device_index").where("user_id", "==", user_id).stream()))
     if n:
         left["device_index"] = n
+    sos_left = len(list(db.collection("sos_events").where("created_by", "==", user_id).stream()))
+    if sos_left:
+        left["sos_events"] = sos_left
     return left
 
 

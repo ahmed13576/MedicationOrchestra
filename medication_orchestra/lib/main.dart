@@ -677,21 +677,10 @@ class _HomeScreenState extends State<HomeScreen> {
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
       final interactions = (resp.data['interactions'] as List<dynamic>?) ?? [];
-      if (interactions.isEmpty) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'There is nothing to alert anyone about: no interactions are '
-              'currently flagged for this profile.',
-            ),
-          ),
-        );
-        return;
-      }
-
-      final top = Map<String, dynamic>.from(interactions.first as Map);
-      final title = (top['title'] as String?) ?? 'a medication risk';
+      final top = interactions.isEmpty
+          ? <String, dynamic>{}
+          : Map<String, dynamic>.from(interactions.first as Map);
+      final title = (top['title'] as String?) ?? 'an emergency';
 
       if (!mounted) return;
       final confirmed = await showDialog<bool>(
@@ -699,10 +688,9 @@ class _HomeScreenState extends State<HomeScreen> {
         builder: (ctx) => AlertDialog(
           title: const Text('\u{1F6A8} Send SOS alert?'),
           content: Text(
-            'This will immediately notify your registered family contacts about:\n\n'
+            'This records an SOS for your linked caregivers about:\n\n'
             '$title\n\n'
-            'It is meant for a real emergency. Your contacts will be told which '
-            'medicines are involved and what to watch for.',
+            'The inbox row is the record. A missing push does not mean the SOS failed to record.',
           ),
           actions: [
             TextButton(
@@ -732,23 +720,13 @@ class _HomeScreenState extends State<HomeScreen> {
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
 
-      final sent = sos.data['sent_to'] ?? 0;
-      final failed = sos.data['failed'] ?? 0;
-      final total = sos.data['total_family_members'] ?? sent;
-      final skipped = (sos.data['skipped'] as List<dynamic>?) ?? const [];
-
       if (!mounted) return;
-      final reachedEveryone = sent == total && failed == 0 && skipped.isEmpty;
+      final message = sos.data['message']?.toString() ??
+          'SOS recorded. Open the inbox to confirm a caregiver has seen it.';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            reachedEveryone
-                ? '\u{1F6A8} Alert delivered to all $sent contact(s).'
-                : 'Alert delivered to $sent of $total contact(s).'
-                    '${skipped.isNotEmpty ? " ${skipped.length} could not be reached." : ""}'
-                    '${failed > 0 ? " $failed failed to send." : ""}',
-          ),
-          backgroundColor: reachedEveryone ? Colors.red : Colors.orange.shade800,
+          content: Text(message),
+          backgroundColor: Colors.red,
           duration: const Duration(seconds: 6),
         ),
       );
