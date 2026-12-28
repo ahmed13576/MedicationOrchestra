@@ -90,13 +90,24 @@ def test_bd_0700_and_1900_follow_the_same_rule(registry):
             assert schedule["schedule_status"] == "partial"
 
 
-def test_verify_schedule_fails_when_a_required_dose_is_absent():
-    schedule = {
-        "dose_times": [],
-        "medications": [{"id": "m1", "timing": ["07:00"], "schedule_kind": "fixed"}],
-    }
-    result = verify_schedule(schedule, [])
+def test_verify_schedule_fails_when_a_required_dose_is_absent(registry):
+    item = med("m1", "Dolo 650", timing=["07:00"], frequency_raw="OD")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    alert_dicts = [a.to_dict() for a in alerts]
+    schedule = build_schedule([item], alert_dicts, "p1", registry=registry)
+    schedule["dose_times"] = []
+    result = verify_schedule(schedule, alert_dicts)
     assert result["verified_against_rules"] is False
+
+
+def test_missing_required_dose_stays_partial_not_unsafe_conflict(registry):
+    item = med("m1", "Dolo 650", timing=["07:00"], frequency_raw="OD")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    schedule = build_schedule([item], [a.to_dict() for a in alerts], "p1", registry=registry)
+    times = [slot["time"] for slot in schedule["dose_times"]]
+    if "07:00" not in times:
+        assert schedule["schedule_status"] == "partial"
+        assert schedule["schedule_status"] != "unsafe_conflict"
 
 
 def test_as_needed_absence_is_not_a_c1_missing_dose(registry):
@@ -113,11 +124,11 @@ Keep the existing as-needed, taper, allergy-blocked, and unconfirmed tests. Afte
 
 Run: `cd backend && PROJECT_ID=ci-project python -m pytest tests/test_clinical_engine.py::test_od_0700_appears_in_dose_times_or_is_named_partial tests/test_clinical_engine.py::test_verify_schedule_fails_when_a_required_dose_is_absent -v`
 
-Expected: FAIL. Current C-1 returns `verified` with empty `dose_times`. Current `verify_schedule` returns `verified_against_rules: true` for that empty payload.
+Expected: FAIL. Current C-1 returns `verified` with empty `dose_times`. Current `verify_schedule` returns `verified_against_rules: true` after `dose_times` is cleared on a real `build_schedule` payload.
 
 - [ ] **Step 3: Write minimal implementation**
 
-Replace the `dose_times` loop that iterates only `DEFAULT_SLOT_TIMES` with a loop over every assigned time, sorted. After the solver runs, if any dose the engine must place today is absent from `dose_times`, set `schedule_status` to `partial` and name the dose in `unscheduled`. In `verify_schedule`, fail when such a dose is absent even if no gap is violated. Do not treat `as_needed`, later taper steps, `blocked_medications`, or `awaiting_confirmation` as C-1 missing doses. Keep the current rule that blocked and unconfirmed medicines keep the schedule from `verified`.
+Replace the `dose_times` loop that iterates only `DEFAULT_SLOT_TIMES` with a loop over every assigned time, sorted. After the solver runs, if any dose the engine must place today is absent from `dose_times`, set `schedule_status` to `partial` and name the dose in `unscheduled`. Emit on the schedule payload the required-dose record that `verify_schedule` reads. In `verify_schedule`, fail when such a dose is absent even if no gap is violated. The verifier must inspect fields that `build_schedule` actually emits. If the only verifier finding is a missing required dose, keep `schedule_status` at `partial`. Do not remap that finding to `unsafe_conflict`. Constraint violations still become `unsafe_conflict`. Do not treat `as_needed`, later taper steps, `blocked_medications`, or `awaiting_confirmation` as C-1 missing doses. Keep the current rule that blocked and unconfirmed medicines keep the schedule from `verified`.
 
 ```python
 assigned_times = sorted({
@@ -210,8 +221,8 @@ def test_deletion_route_still_reachable_after_consent_withdrawal(api):
     api.post("/api/v1/users/consent", json={
         "consent_version": "1.0", "accepted": False, "purposes": [],
     })
-    response = api.delete("/api/v1/users/data")
-    assert response.status_code != 403
+    response = api.delete("/api/v1/users/data", params={"confirm": "DELETE_MY_DATA"})
+    assert response.status_code == 200
 ```
 
 Add the same 403 pin for profile create and delete, meal-time write, allergy write and delete, medication edit, identity confirm, medication delete, interaction acknowledge and un-acknowledge, and family delete. Use `medication_review` for clinical routes and `caregiver_sharing` for family routes. Keep the existing consent tests for scan, family add, interactions, schedule generate, and SOS.
@@ -254,6 +265,7 @@ git commit -m "Require consent on signed-in health-data routes"
 **Files:**
 - Modify: `medication_orchestra/lib/screens/schedule_screen.dart`
 - Modify: `medication_orchestra/lib/services/fcm_service.dart`
+- Create: `medication_orchestra/lib/services/schedule_status.dart`
 - Test: `medication_orchestra/test/widget_test.dart`
 
 **Interfaces:**
@@ -263,11 +275,16 @@ git commit -m "Require consent on signed-in health-data routes"
 - [ ] **Step 1: Write the failing test**
 
 ```dart
-test('client does not invent verified schedule status', () {
-  const incoming = {'schedule_status': 'partial', 'dose_times': []};
-  expect(incoming['schedule_status'], isNot('verified'));
+test('schedule screen displays backend status and never invents verified', () {
+  expect(
+    scheduleStatusFromBackend({'schedule_status': 'partial', 'dose_times': []}),
+    'partial',
+  );
+  expect(scheduleStatusFromBackend(null), isNot('verified'));
 });
 ```
+
+`scheduleStatusFromBackend` is the function `ScheduleScreen` uses to apply `schedule_status`. The test fails if that path invents `verified`. Do not replace it with a literal map assertion that never calls client code.
 
 Add a test that a stale schedule calls `FcmService.cancelDoseReminders` and does not call `scheduleDailyDoses` until a new backend schedule arrives. Pin the real schedule-screen path. The current `_scheduleReminders` returns early when `doseTimes` is empty and leaves old OS reminders in place.
 
@@ -416,7 +433,7 @@ Expected: FAIL. Current family add accepts `fcm_token`.
 
 Replace token-paste linking with invite, approval, and revoke. The person whose records would be shared must approve. Generate unguessable invite ids with `secrets.token_urlsafe`. Register each device through `POST /api/v1/devices/register`. Add deny-by-default Firestore rules for new household collections before any client read. Remove the paste field from `FamilyScreen`. Gate every caregiver health-data read on approved membership and the patient's `caregiver_sharing` scope.
 
-Do not pick invite lifetime. Do not let one patient join two households. Do not assign a dual role. Layer 2 profiles stay on the signed-in account until creator role is decided.
+Do not pick invite lifetime. Do not implement dual household membership or a combined patient/caregiver role, and do not add a product rule that allows or forbids them. Layer 2 profiles stay on the signed-in account until creator role is decided.
 
 - [ ] **Step 4: Run tests to verify they pass**
 

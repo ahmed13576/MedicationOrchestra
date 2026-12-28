@@ -198,7 +198,8 @@ Linking uses invite and approval. The caregiver never pastes an FCM token. Each 
 - Caregiver list edit without grant returns 403. The list stays unchanged.
 - Invite already used or revoked returns 409.
 - A schedule missing a dose the engine must place today returns `partial`. The backend does not return `verified`. The client shows the missing doses. `unsafe_conflict` is reserved for a violated constraint. As-needed medicines, later taper steps, allergy-blocked medicines, and unconfirmed identities are not missing prescribed doses.
-- Verifier disagreement returns `unsafe_conflict`. The client does not offer a verified tick.
+- If `verify_schedule` finds that a required dose is absent, `build_schedule` keeps `schedule_status` at `partial`. That finding is not remapped to `unsafe_conflict`.
+- Verifier disagreement on a violated constraint returns `unsafe_conflict`. The client does not offer a verified tick.
 - Duplicate `client_event_id` returns 200 with the original event.
 - SOS with no linked caregiver still stores the SOS row if the write reached the backend. The patient view says no caregiver is linked. The API does not claim a push was sent.
 - FCM failure leaves the inbox row in place. The receipt stays unopened. The API does not say delivered.
@@ -245,16 +246,16 @@ Safety and C-1:
 
 - After the fix, OD `07:00` appears in `dose_times`. If the engine cannot place that dose, the status is `partial` and the response names the dose. Empty `dose_times` plus `verified` fails the test.
 - BD `07:00` and `19:00` follow the same rule for both doses.
-- `verify_schedule` fails when a dose the engine must place today is absent, even if no interaction gap is violated.
+- `verify_schedule` fails when a dose the engine must place today is absent, even if no interaction gap is violated. The test uses a schedule payload that `build_schedule` actually emits, then removes the placed dose from `dose_times`. It does not rely on a top-level field that real schedules omit.
 - An as-needed medicine, a later taper step, an allergy-blocked medicine, and an unconfirmed identity are absent from `dose_times` without being treated as a C-1 missing dose. Allergy-blocked and unconfirmed medicines still keep the schedule from `verified`.
-- A Flutter widget or unit test checks that the client never writes `verified` itself and displays the backend status.
+- A Flutter widget or unit test checks that the client never writes `verified` itself and displays the backend status. That test calls the schedule-screen or cache path that applies `schedule_status`. A literal map assertion that never touches client code does not satisfy this rule.
 - After a list change, allergy change, meal-time change, or identity confirmation, reminders from the previous `dose_times` are cancelled until a new backend schedule arrives.
 
 Privacy:
 
 - The four GET routes named in the measured baseline return 403 without consent.
 - These health-data handlers also refuse without the matching scope: profile create and delete, meal-time write, allergy write and delete, medication edit, identity confirm, medication delete, interaction acknowledge and un-acknowledge, family delete, SOS, schedule generate, scan, confirm, and manual add.
-- `GET /api/v1/users/export` and `DELETE /api/v1/users/data` stay available to the signed-in owner after withdrawal.
+- `GET /api/v1/users/export` and `DELETE /api/v1/users/data` stay available to the signed-in owner after withdrawal. The deletion test calls `DELETE` with `confirm=DELETE_MY_DATA` and asserts success. A request without that confirm token is not evidence that deletion stayed available.
 - Consent withdrawal blocks the next health-data read.
 - A revoked membership cannot read the patient list.
 
