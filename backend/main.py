@@ -1633,7 +1633,16 @@ async def caregiver_read_schedule(
     user_id: str = Depends(verify_firebase_token),
 ):
     linked = _require_caregiver_read(household_id, patient_id, user_id)
-    return await generate_schedule_endpoint(profile_id="all", language="en", user_id=linked)
+    schedules = []
+    for doc in _user_ref(linked).collection("schedules").stream():
+        data = doc.to_dict() or {}
+        if data.get("date") == _today():
+            schedules.append(data)
+    return {
+        "patient_id": patient_id,
+        "schedules": schedules,
+        "schedule": schedules[0] if len(schedules) == 1 else None,
+    }
 
 
 @app.get("/api/v1/households/{household_id}/patients/{patient_id}/warnings")
@@ -1643,7 +1652,17 @@ async def caregiver_read_warnings(
     user_id: str = Depends(verify_firebase_token),
 ):
     linked = _require_caregiver_read(household_id, patient_id, user_id)
-    return await get_interactions(profile_id="all", language="en", user_id=linked)
+    alerts = []
+    for doc in _user_ref(linked).collection("alerts").stream():
+        stored = doc.to_dict() or {}
+        alert = stored.get("alert") or stored
+        if alert:
+            alerts.append(alert)
+    return {
+        "patient_id": patient_id,
+        "interactions": alerts,
+        "count": len(alerts),
+    }
 
 
 @app.get("/api/v1/households/{household_id}/patients/{patient_id}/adherence")
@@ -1763,13 +1782,14 @@ async def log_dose_event(
     if not _SCHEDULED_TIME.match(payload.scheduled_time):
         raise HTTPException(422, "scheduled_time must be HH:MM.")
 
-    existing = list(
-        _dose_events_ref(user_id, payload.profile_id)
-        .where("client_event_id", "==", payload.client_event_id)
-        .stream()
-    )
-    if existing:
-        return _dose_event_body(existing[0].to_dict())
+    for profile in _user_ref(user_id).collection("profiles").stream():
+        existing = list(
+            _dose_events_ref(user_id, profile.id)
+            .where("client_event_id", "==", payload.client_event_id)
+            .stream()
+        )
+        if existing:
+            return _dose_event_body(existing[0].to_dict())
 
     event_id = str(uuid.uuid4())
     recorded_at = _now().isoformat()
