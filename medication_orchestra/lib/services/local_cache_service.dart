@@ -180,6 +180,16 @@ class LocalCacheService {
     }
   }
 
+  /// Drops one profile's cached schedule without hiding the rest of the
+  /// health cache. Used when a linked-patient read is revoked.
+  static Future<void> clearSchedule(String profileId, String date) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_scheduleKey(profileId, date));
+      await prefs.remove(_scheduleTsKey(profileId, date));
+    } catch (_) {}
+  }
+
   static CacheMiss emptyMiss() => const CacheMiss();
 
   /// Returns when the schedule for [profileId] on [date] was last saved.

@@ -557,4 +557,46 @@ void main() {
     expect(caregiver.contains('caregiver_record_retry_button'), isTrue);
     expect(caregiver.contains('_loadPatientRecords'), isTrue);
   });
+
+  test('a revoked linked schedule is dropped without hiding the patient cache', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.saveMedications(
+      'p1',
+      [
+        {'id': 'm1', 'brand_name': 'Dolo 650'},
+      ],
+    );
+    await LocalCacheService.saveSchedule(
+      'caregiver-patient-1',
+      '2026-12-28',
+      {
+        'schedule_status': 'verified',
+        'dose_times': [
+          {'time': '08:00'},
+        ],
+      },
+    );
+    expect(
+      await LocalCacheService.loadSchedule('caregiver-patient-1', '2026-12-28'),
+      isNotNull,
+    );
+
+    await LocalCacheService.clearSchedule('caregiver-patient-1', '2026-12-28');
+    expect(
+      await LocalCacheService.loadSchedule('caregiver-patient-1', '2026-12-28'),
+      isNull,
+    );
+    expect(LocalCacheService.healthCacheVisible, isTrue);
+    expect(await LocalCacheService.loadMedications('p1'), isNotEmpty);
+
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(schedule.contains('clearSchedule'), isTrue);
+    expect(schedule.contains('if (!widget.isCaregiverRead)'), isTrue);
+    final caregiverLoad = schedule.split('Linked-patient schedules stay hidden').last;
+    expect(caregiverLoad.contains('loadSchedule'), isTrue);
+    expect(
+      schedule.contains('if (!widget.isCaregiverRead) {\n      localSchedule'),
+      isTrue,
+    );
+  });
 }

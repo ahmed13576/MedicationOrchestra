@@ -118,10 +118,16 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     }
 
     // ── Step 1: Show local cache immediately (zero latency, works offline) ────
-    final localSchedule = await LocalCacheService.loadSchedule(pid, today);
-    final localTs       = await LocalCacheService.loadScheduleCachedAt(pid, today);
-    if (localSchedule != null && mounted) {
-      _applyScheduleData(localSchedule, cachedAt: localTs, fromLocal: true);
+    // Linked-patient schedules stay hidden until the live read succeeds. A
+    // cached timetable must not reappear after consent or membership is revoked.
+    Map<String, dynamic>? localSchedule;
+    DateTime? localTs;
+    if (!widget.isCaregiverRead) {
+      localSchedule = await LocalCacheService.loadSchedule(pid, today);
+      localTs       = await LocalCacheService.loadScheduleCachedAt(pid, today);
+      if (localSchedule != null && mounted) {
+        _applyScheduleData(localSchedule, cachedAt: localTs, fromLocal: true);
+      }
     }
 
     // ── Step 2: Fetch fresh schedule from backend ──────────────────────────
@@ -202,6 +208,8 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         if (!widget.isCaregiverRead) {
           await LocalCacheService.hideHealthCache();
           await FcmService.cancelDoseReminders();
+        } else {
+          await LocalCacheService.clearSchedule(pid, today);
         }
         if (mounted) {
           setState(() {
