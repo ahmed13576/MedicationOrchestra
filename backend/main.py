@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -267,8 +268,11 @@ class FamilyMemberPayload(BaseModel):
 
 
 class SosPayload(BaseModel):
-    alert_id: str = Field(min_length=1, max_length=200)
+    alert_id: str = Field(default="", max_length=200)
     patient_name: str = Field(default="", max_length=80)
+    household_id: str = Field(default="", max_length=80)
+    patient_id: str = Field(default="", max_length=80)
+    location: dict | None = None
 
 
 class DoseEventPayload(BaseModel):
@@ -1131,10 +1135,16 @@ async def add_family_member(
     user_id: str = Depends(verify_firebase_token),
 ):
     _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    if payload.fcm_token.strip():
+        raise HTTPException(
+            422,
+            "Family linking uses an invite. Register each device through "
+            "POST /api/v1/devices/register. Do not paste an FCM token.",
+        )
     member_id = await firestore_service.add_family_member(
         user_id,
         sanitize_text_input(payload.name, max_length=80),
-        payload.fcm_token.strip(),
+        "",
         phone=sanitize_text_input(payload.phone, max_length=20),
         relationship=sanitize_text_input(payload.relationship, max_length=40),
     )
@@ -1179,6 +1189,10 @@ async def trigger_sos_alert(
       * the response is a delivery receipt, not a count.
     """
     _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
+    if payload.patient_id and payload.patient_id != user_id:
+        raise HTTPException(
+            403, "A caregiver cannot trigger SOS for the patient until write tiers are decided."
+        )
     _guard(user_id, "sos")
     _guard(user_id, "sos_outbound")
 
@@ -1270,6 +1284,347 @@ async def trigger_sos_alert(
             + (f" {len(skipped)} skipped." if skipped else "")
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Household invites and caregiver reads
+# ---------------------------------------------------------------------------
+
+class InvitePayload(BaseModel):
+    role: str = Field(default="caregiver", max_length=16)
+
+
+def _household_ref(household_id: str):
+    return db.collection("households").document(household_id)
+
+
+def _invite_ref(invite_id: str):
+    return db.collection("invites").document(invite_id)
+
+
+def _member_ref(household_id: str, uid: str):
+    return _household_ref(household_id).collection("members").document(uid)
+
+
+def _household_patient_ref(household_id: str, patient_id: str):
+    return _household_ref(household_id).collection("patients").document(patient_id)
+
+
+def _ensure_household(user_id: str) -> str:
+    """Return this account's household, creating one the signer belongs to.
+
+    Creator role stays an open decision: the signer is stored as created_by
+    and as a linked patient, without a product rule about who may create.
+    """
+    user_doc = _user_ref(user_id).get()
+    existing = (user_doc.to_dict() or {}).get("household_id") if user_doc.exists else None
+    if existing and _household_ref(existing).get().exists:
+        return existing
+    household_id = str(uuid.uuid4())
+    _household_ref(household_id).set({
+        "household_id": household_id,
+        "created_by": user_id,
+        "created_at": _now().isoformat(),
+    })
+    _member_ref(household_id, user_id).set({
+        "uid": user_id,
+        "role": "patient",
+        "status": "approved",
+    })
+    _household_patient_ref(household_id, user_id).set({
+        "patient_id": user_id,
+        "linked_uid": user_id,
+        "display_name": "",
+        "location_share": False,
+    })
+    _user_ref(user_id).set({"household_id": household_id}, merge=True)
+    return household_id
+
+
+def _member_status(household_id: str, uid: str) -> str:
+    doc = _member_ref(household_id, uid).get()
+    if not doc.exists:
+        return ""
+    return str((doc.to_dict() or {}).get("status") or "")
+
+
+def _require_approved_member(household_id: str, uid: str) -> dict:
+    household = _household_ref(household_id).get()
+    if not household.exists:
+        raise HTTPException(404, "That household is not on file.")
+    status = _member_status(household_id, uid)
+    if status != "approved":
+        raise HTTPException(403, "This invite is not approved.")
+    return household.to_dict() or {}
+
+
+def _linked_patient_uid(household_id: str, patient_id: str) -> str:
+    doc = _household_patient_ref(household_id, patient_id).get()
+    if not doc.exists:
+        # A profile id with no linked login is a dependent record. Cross-account
+        # reads stay closed until dependent consent is decided.
+        raise HTTPException(403, "This patient record has no linked login.")
+    linked = (doc.to_dict() or {}).get("linked_uid") or ""
+    if not linked:
+        raise HTTPException(403, "This patient record has no linked login.")
+    return linked
+
+
+def _require_caregiver_read(household_id: str, patient_id: str, reader_uid: str) -> str:
+    _require_approved_member(household_id, reader_uid)
+    linked = _linked_patient_uid(household_id, patient_id)
+    if reader_uid != linked:
+        _require_consent(linked, consent_service.SCOPE_CAREGIVER_SHARING)
+        _require_consent(reader_uid, consent_service.SCOPE_CAREGIVER_SHARING)
+    else:
+        _require_consent(linked, consent_service.SCOPE_MEDICATION_REVIEW)
+    return linked
+
+
+@app.post("/api/v1/invites")
+async def create_invite(
+    payload: InvitePayload,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    role = payload.role if payload.role in {"caregiver", "patient"} else "caregiver"
+    household_id = _ensure_household(user_id)
+    invite_id = secrets.token_urlsafe(32)
+    _invite_ref(invite_id).set({
+        "invite_id": invite_id,
+        "household_id": household_id,
+        "role": role,
+        "created_by": user_id,
+        "status": "pending",
+        "accepted_by": "",
+    })
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=invite_id,
+        detail={"action": "invite_created", "role": role},
+    )
+    return {
+        "invite_id": invite_id,
+        "household_id": household_id,
+        "role": role,
+        "status": "pending",
+    }
+
+
+@app.get("/api/v1/invites/{invite_id}")
+async def get_invite(
+    invite_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    doc = _invite_ref(invite_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That invite is not on file.")
+    data = doc.to_dict() or {}
+    return {
+        "invite_id": invite_id,
+        "household_id": data.get("household_id"),
+        "role": data.get("role"),
+        "status": data.get("status"),
+    }
+
+
+@app.post("/api/v1/invites/{invite_id}/accept")
+async def accept_invite(
+    invite_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    doc = _invite_ref(invite_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That invite is not on file.")
+    data = doc.to_dict() or {}
+    if data.get("status") in {"revoked", "approved"}:
+        raise HTTPException(409, "That invite is no longer open.")
+    household_id = data["household_id"]
+    _member_ref(household_id, user_id).set({
+        "uid": user_id,
+        "role": data.get("role") or "caregiver",
+        "status": "pending",
+        "invite_id": invite_id,
+    })
+    _invite_ref(invite_id).set({"accepted_by": user_id, "status": "accepted"}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=invite_id,
+        detail={"action": "invite_accepted"},
+    )
+    return {"invite_id": invite_id, "status": "accepted", "household_id": household_id}
+
+
+@app.post("/api/v1/invites/{invite_id}/approve")
+async def approve_invite(
+    invite_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """The person whose records would be shared must approve the link."""
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    doc = _invite_ref(invite_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That invite is not on file.")
+    data = doc.to_dict() or {}
+    if data.get("created_by") != user_id:
+        raise HTTPException(403, "Only the person whose records would be shared can approve.")
+    if data.get("status") == "revoked":
+        raise HTTPException(409, "That invite was revoked.")
+    accepted_by = data.get("accepted_by") or ""
+    if not accepted_by:
+        raise HTTPException(409, "That invite has not been accepted yet.")
+    household_id = data["household_id"]
+    _member_ref(household_id, accepted_by).set({"status": "approved"}, merge=True)
+    _invite_ref(invite_id).set({"status": "approved"}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=invite_id,
+        detail={"action": "invite_approved", "member": accepted_by},
+    )
+    return {"invite_id": invite_id, "status": "approved", "household_id": household_id}
+
+
+@app.post("/api/v1/households/{household_id}/members/{member_uid}/revoke")
+async def revoke_membership(
+    household_id: str,
+    member_uid: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    household = _household_ref(household_id).get()
+    if not household.exists:
+        raise HTTPException(404, "That household is not on file.")
+    created_by = (household.to_dict() or {}).get("created_by")
+    if user_id != created_by and user_id != member_uid:
+        raise HTTPException(403, "Only a household member can revoke this link.")
+    if not _member_ref(household_id, member_uid).get().exists:
+        raise HTTPException(404, "That membership is not on file.")
+    _member_ref(household_id, member_uid).set({"status": "revoked"}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=member_uid,
+        detail={"action": "revoked", "household_id": household_id},
+    )
+    return {"household_id": household_id, "member_uid": member_uid, "status": "revoked"}
+
+
+@app.get("/api/v1/households/{household_id}/patients")
+async def list_household_patients(
+    household_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    patients = []
+    for doc in _household_ref(household_id).collection("patients").stream():
+        data = doc.to_dict() or {}
+        linked = data.get("linked_uid") or ""
+        if user_id != linked:
+            if not linked:
+                continue
+            _require_consent(linked, consent_service.SCOPE_CAREGIVER_SHARING)
+        patients.append({
+            "patient_id": data.get("patient_id") or doc.id,
+            "linked_uid": linked,
+            "display_name": data.get("display_name") or "",
+        })
+    return {"patients": patients, "count": len(patients)}
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/medications")
+async def caregiver_list_medications(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    profiles = await firestore_service.get_profiles(linked)
+    medications = {}
+    for profile in profiles:
+        pid = profile.get("profile_id") or profile.get("id")
+        if pid:
+            medications[pid] = await firestore_service.get_medications_for_profile(linked, pid)
+    return {"patient_id": patient_id, "profiles": profiles, "medications": medications}
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/schedule")
+async def caregiver_read_schedule(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    return await generate_schedule_endpoint(profile_id="all", language="en", user_id=linked)
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/warnings")
+async def caregiver_read_warnings(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    return await get_interactions(profile_id="all", language="en", user_id=linked)
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/adherence")
+async def caregiver_read_adherence(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    profiles = await firestore_service.get_profiles(linked)
+    logs = []
+    for profile in profiles:
+        pid = profile.get("profile_id") or profile.get("id")
+        if pid:
+            logs.append(await get_adherence(pid, user_id=linked))
+    return {"patient_id": patient_id, "profiles": logs}
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/refills")
+async def caregiver_read_refills(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    profiles = await firestore_service.get_profiles(linked)
+    refills = []
+    for profile in profiles:
+        pid = profile.get("profile_id") or profile.get("id")
+        if not pid:
+            continue
+        for doc in _refills_ref(linked, pid).stream():
+            refills.append(doc.to_dict() or {})
+    return {"patient_id": patient_id, "refills": refills}
+
+
+@app.patch("/api/v1/households/{household_id}/patients/{patient_id}/medications/{med_id}")
+async def caregiver_edit_medication(
+    household_id: str,
+    patient_id: str,
+    med_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    raise HTTPException(403, "A caregiver cannot edit this list unless the patient granted edit.")
+
+
+@app.post("/api/v1/households/{household_id}/patients/{patient_id}/dose-events")
+async def caregiver_log_dose(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    raise HTTPException(403, "Caregiver dose logging stays closed until write tiers are decided.")
+
+
+@app.put("/api/v1/households/{household_id}/patients/{patient_id}/medications/{med_id}/refill")
+async def caregiver_edit_refill(
+    household_id: str,
+    patient_id: str,
+    med_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    raise HTTPException(403, "Caregiver refill edits stay closed until write tiers are decided.")
 
 
 # ---------------------------------------------------------------------------

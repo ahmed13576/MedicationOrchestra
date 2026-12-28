@@ -314,7 +314,6 @@ def _sos_setup(api, *, link_device: bool = True) -> str:
         })
     api.post("/api/v1/family", json={
         "name": "Anita", "relationship": "daughter",
-        "fcm_token": "device-token-anita" if link_device else "",
         "phone": "+919000000000",
     })
     alerts = api.get("/api/v1/interactions").json()["interactions"]
@@ -336,7 +335,7 @@ def test_sos_uses_the_alert_id_the_api_itself_issued(api):
 def test_sos_rejects_an_alert_that_does_not_exist(api):
     """The old client posted a field the payload never contained; that must fail
     loudly instead of silently doing nothing."""
-    api.post("/api/v1/family", json={"name": "Anita", "fcm_token": "t"})
+    api.post("/api/v1/family", json={"name": "Anita"})
     response = api.post("/api/v1/sos/alert", json={
         "alert_id": "a-fabricated-id", "patient_name": "Dad",
     })
@@ -605,7 +604,7 @@ def test_the_refusal_names_the_scope_that_is_missing(api):
     # Caregiver sharing was never agreed to, so adding a caregiver is refused,
     # and the refusal says exactly which agreement is missing.
     response = api.post("/api/v1/family", json={
-        "name": "Ravi", "fcm_token": "tok", "phone": "", "relationship": "son",
+        "name": "Ravi", "phone": "", "relationship": "son",
     })
     assert response.status_code == 403
     detail = response.json()["detail"]
@@ -736,7 +735,7 @@ def _populate_household(api) -> str:
     api.post(f"/api/v1/profiles/{profile_id}/allergies", json={"label": "Brufen"})
     api.post("/api/v1/devices/register", json={"fcm_token": "device-token-1", "platform": "android"})
     api.post("/api/v1/family", json={
-        "name": "Ravi", "fcm_token": "family-token-2", "phone": "",
+        "name": "Ravi", "phone": "",
         "relationship": "son",
     })
     api.post("/api/v1/schedule/generate", json={"profile_id": profile_id})
@@ -862,7 +861,7 @@ def test_remaining_health_writes_refused_without_consent(api):
     allergy = api.post(
         f"/api/v1/profiles/{profile_id}/allergies", json={"label": "ibuprofen"},
     ).json()["allergy"]
-    family = api.post("/api/v1/family", json={"name": "Ravi", "fcm_token": "tok"}).json()
+    family = api.post("/api/v1/family", json={"name": "Ravi"}).json()
     alerts = api.get("/api/v1/interactions").json().get("interactions") or []
     alert_id = alerts[0]["id"] if alerts else "missing-alert"
     _clear_consent(api)
@@ -1027,3 +1026,123 @@ def test_dose_and_refill_routes_refused_without_consent(api):
         f"/api/v1/profiles/{profile_id}/medications/{med_id}/refill",
         json={"remaining_count": 3},
     ))
+
+
+# ---------------------------------------------------------------------------
+# Task 5: invite linking and caregiver fail-closed reads
+# ---------------------------------------------------------------------------
+
+def _approve_caregiver(api, caregiver_api) -> dict:
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    accepted = caregiver_api.post(f"/api/v1/invites/{invite['invite_id']}/accept")
+    assert accepted.status_code == 200, accepted.text
+    approved = api.post(f"/api/v1/invites/{invite['invite_id']}/approve")
+    assert approved.status_code == 200, approved.text
+    return invite
+
+
+def test_pending_invite_cannot_read_patient_list(api, caregiver_api):
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    response = caregiver_api.get(f"/api/v1/households/{invite['household_id']}/patients")
+    assert response.status_code in {403, 404}
+
+
+def test_accepted_but_unapproved_invite_cannot_read_patient_list(api, caregiver_api):
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    caregiver_api.post(f"/api/v1/invites/{invite['invite_id']}/accept")
+    response = caregiver_api.get(f"/api/v1/households/{invite['household_id']}/patients")
+    assert response.status_code in {403, 404}
+
+
+def test_family_add_rejects_pasted_fcm_token(api):
+    response = api.post("/api/v1/family", json={"name": "Ravi", "fcm_token": "tok"})
+    assert response.status_code in {400, 422}
+
+
+def test_guessed_invite_id_returns_404(api):
+    response = api.get("/api/v1/invites/not-a-real-invite")
+    assert response.status_code == 404
+
+
+def test_invite_id_is_unguessable(api):
+    invite = api.post("/api/v1/invites", json={"role": "caregiver"}).json()
+    assert invite["invite_id"]
+    assert invite["invite_id"] != "not-a-real-invite"
+    assert len(invite["invite_id"]) >= 22
+    assert "fcm_token" not in invite
+
+
+def test_revoked_membership_cannot_read(api, caregiver_api):
+    invite = _approve_caregiver(api, caregiver_api)
+    listed = caregiver_api.get(f"/api/v1/households/{invite['household_id']}/patients")
+    assert listed.status_code == 200
+    api.post(f"/api/v1/households/{invite['household_id']}/members/{caregiver_api.user_id}/revoke")
+    response = caregiver_api.get(f"/api/v1/households/{invite['household_id']}/patients")
+    assert response.status_code in {403, 404}
+
+
+def test_caregiver_list_edit_without_grant_returns_403(api, caregiver_api):
+    invite = _approve_caregiver(api, caregiver_api)
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    med_id = api.post("/api/v1/medications/manual", json={
+        "profile_id": profile_id, "brand_name": "Dolo 650", "dosage": "650mg",
+    }).json()["medication_id"]
+    response = caregiver_api.patch(
+        f"/api/v1/households/{invite['household_id']}/patients/{api.user_id}/medications/{med_id}",
+        json={"dosage": "500mg"},
+    )
+    assert response.status_code == 403
+    meds = api.get(f"/api/v1/profiles/{profile_id}/medications").json()
+    stored = next(m for m in meds["medications"] if m.get("id") == med_id or m.get("medication_id") == med_id)
+    assert stored.get("dosage") == "650mg"
+
+
+def test_caregiver_writes_for_the_patient_are_refused_while_tiers_are_open(api, caregiver_api):
+    invite = _approve_caregiver(api, caregiver_api)
+    hid = invite["household_id"]
+    patient = api.user_id
+    dose = caregiver_api.post(
+        f"/api/v1/households/{hid}/patients/{patient}/dose-events",
+        json={
+            "profile_id": patient, "med_id": "m1", "scheduled_date": "2026-12-28",
+            "scheduled_time": "08:00", "status": "taken", "client_event_id": "cg-dose",
+        },
+    )
+    refill = caregiver_api.put(
+        f"/api/v1/households/{hid}/patients/{patient}/medications/m1/refill",
+        json={"remaining_count": 4},
+    )
+    sos = caregiver_api.post("/api/v1/sos/alert", json={
+        "patient_name": "Dad", "household_id": hid, "patient_id": patient,
+    })
+    assert dose.status_code == 403
+    assert refill.status_code == 403
+    assert sos.status_code == 403
+
+
+def test_caregiver_read_without_patient_caregiver_sharing_returns_403(api, caregiver_api):
+    invite = _approve_caregiver(api, caregiver_api)
+    hid = invite["household_id"]
+    patient = api.user_id
+    api.post("/api/v1/users/consent", json={
+        "consent_version": "1.0", "accepted": True,
+        "purposes": ["medication_review", "photo_storage", "sos_contacts"],
+    })
+    for path in (
+        f"/api/v1/households/{hid}/patients/{patient}/medications",
+        f"/api/v1/households/{hid}/patients/{patient}/schedule",
+        f"/api/v1/households/{hid}/patients/{patient}/warnings",
+        f"/api/v1/households/{hid}/patients/{patient}/adherence",
+        f"/api/v1/households/{hid}/patients/{patient}/refills",
+    ):
+        response = caregiver_api.get(path)
+        assert response.status_code == 403, path
+
+
+def test_cross_account_read_of_unlinked_patient_returns_403(api, caregiver_api):
+    invite = _approve_caregiver(api, caregiver_api)
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dependent"}).json()["profile_id"]
+    response = caregiver_api.get(
+        f"/api/v1/households/{invite['household_id']}/patients/{profile_id}/medications"
+    )
+    assert response.status_code == 403

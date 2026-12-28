@@ -3,8 +3,7 @@ import 'package:dio/dio.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../config/api_config.dart';
 
-/// Manages family member SOS contacts.
-/// Family members receive FCM push notifications when SOS is triggered.
+/// Household linking by invite. Device tokens are never pasted here.
 class FamilyScreen extends StatefulWidget {
   const FamilyScreen({super.key});
 
@@ -108,8 +107,7 @@ class _FamilyScreenState extends State<FamilyScreen> {
   }
 
   Future<void> _showAddMemberSheet() async {
-    final nameCtrl = TextEditingController();
-    final tokenCtrl = TextEditingController();
+    final inviteCtrl = TextEditingController();
     final formKey = GlobalKey<FormState>();
 
     await showModalBottomSheet(
@@ -132,61 +130,51 @@ class _FamilyScreenState extends State<FamilyScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Add Family SOS Contact',
+                'Link a caregiver',
                 style: TextStyle(
                     fontSize: 18, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 6),
               const Text(
-                'Ask your family member to open the Medication Orchestra app → '
-                'Settings → "Copy My Device Token", then paste it here.',
+                'Create an invite for a caregiver, or accept an invite you were given. '
+                'Access starts only after the person whose records would be shared approves.',
                 style: TextStyle(fontSize: 12, color: Colors.grey),
               ),
               const SizedBox(height: 16),
-              TextFormField(
-                key: const Key('family_member_name_field'),
-                controller: nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Name',
-                  hintText: 'e.g. Mum, Brother, Wife',
-                  border: OutlineInputBorder(),
-                ),
-                textCapitalization: TextCapitalization.words,
-                validator: (v) =>
-                    (v == null || v.trim().isEmpty) ? 'Name is required' : null,
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                key: const Key('family_member_token_field'),
-                controller: tokenCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Device Token (FCM)',
-                  hintText: 'Paste the token from the family member\'s app',
-                  border: OutlineInputBorder(),
-                ),
-                maxLines: 2,
-                validator: (v) =>
-                    (v == null || v.trim().isEmpty)
-                        ? 'Device token is required'
-                        : null,
-              ),
-              const SizedBox(height: 16),
               ElevatedButton(
-                key: const Key('add_family_member_button'),
+                key: const Key('create_invite_button'),
                 onPressed: () async {
-                  if (!formKey.currentState!.validate()) return;
-                  Navigator.pop(ctx); // close sheet
-                  await _addMember(
-                    nameCtrl.text.trim(),
-                    tokenCtrl.text.trim(),
-                  );
+                  Navigator.pop(ctx);
+                  await _createInvite();
                 },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF1A73E8),
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
-                child: const Text('Add Contact'),
+                child: const Text('Create caregiver invite'),
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                key: const Key('invite_id_field'),
+                controller: inviteCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Invite id',
+                  hintText: 'Paste the invite id you were given',
+                  border: OutlineInputBorder(),
+                ),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? 'Invite id is required' : null,
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                key: const Key('accept_invite_button'),
+                onPressed: () async {
+                  if (!formKey.currentState!.validate()) return;
+                  Navigator.pop(ctx);
+                  await _acceptInvite(inviteCtrl.text.trim());
+                },
+                child: const Text('Accept invite'),
               ),
             ],
           ),
@@ -195,29 +183,84 @@ class _FamilyScreenState extends State<FamilyScreen> {
     );
   }
 
-  Future<void> _addMember(String name, String fcmToken) async {
+  Future<void> _createInvite() async {
     try {
       final token = await _getAuthToken();
       final resp = await _dio.post(
-        '${ApiConfig.baseUrl}/api/v1/family',
-        data: {'name': name, 'fcm_token': fcmToken},
+        '${ApiConfig.baseUrl}/api/v1/invites',
+        data: {'role': 'caregiver'},
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
-      final newMember = {
-        'member_id': resp.data['member_id'],
-        'name': name,
-        'fcm_token': fcmToken,
-      };
-      setState(() => _members.add(newMember));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('"$name" added to SOS contacts!')),
-        );
-      }
+      final inviteId = resp.data['invite_id']?.toString() ?? '';
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Invite created'),
+          content: SelectableText(
+            'Share this invite id with the caregiver:\n\n$inviteId\n\n'
+            'They must accept it. You still need to approve the link before they can read records.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+            TextButton(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await _approveInvite(inviteId);
+              },
+              child: const Text('Approve after they accept'),
+            ),
+          ],
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to add contact: $e')),
+        SnackBar(content: Text('Failed to create invite: $e')),
+      );
+    }
+  }
+
+  Future<void> _acceptInvite(String inviteId) async {
+    try {
+      final token = await _getAuthToken();
+      await _dio.post(
+        '${ApiConfig.baseUrl}/api/v1/invites/$inviteId/accept',
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Invite accepted. Access waits until the patient approves.'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to accept invite: $e')),
+      );
+    }
+  }
+
+  Future<void> _approveInvite(String inviteId) async {
+    try {
+      final token = await _getAuthToken();
+      await _dio.post(
+        '${ApiConfig.baseUrl}/api/v1/invites/$inviteId/approve',
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Caregiver link approved.')),
+      );
+      await _loadMembers();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to approve invite: $e')),
       );
     }
   }
@@ -277,14 +320,14 @@ class _FamilyScreenState extends State<FamilyScreen> {
               Icon(Icons.family_restroom, size: 64, color: Colors.grey),
               SizedBox(height: 16),
               Text(
-                'No family SOS contacts yet.',
+                'No linked caregivers yet.',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 textAlign: TextAlign.center,
               ),
               SizedBox(height: 8),
               Text(
-                'Tap + to add a family member.\nThey will receive emergency alerts '
-                'when you tap the SOS button.',
+                'Tap + to create or accept an invite.\n'
+                'A caregiver can read records only after you approve the link.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.grey, fontSize: 14),
               ),
