@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:medication_orchestra/screens/login_screen.dart';
 import 'package:medication_orchestra/services/local_cache_service.dart';
 import 'package:medication_orchestra/services/schedule_status.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Widget tests run without Firebase: LoginScreen only touches FirebaseAuth when
 /// a button is pressed, so it can be pumped as-is.
@@ -77,5 +78,93 @@ void main() {
     final cached = LocalCacheService.emptyMiss();
     expect(cached.scheduleStatus, isNot('verified'));
     expect(cached.medications, isEmpty);
+  });
+
+  test('queued dose log stays pending until backend ack', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '22:00',
+      status: 'taken',
+      clientEventId: 'evt-offline-1',
+    );
+    final pending = await LocalCacheService.pendingWrites();
+    expect(pending, hasLength(1));
+    expect(pending.first['status'], 'pending');
+    expect(pending.first['scheduled_date'], '2026-12-28');
+    expect(pending.first['client_event_id'], 'evt-offline-1');
+
+    await LocalCacheService.acknowledgeWrite('evt-offline-1');
+    expect(await LocalCacheService.pendingWrites(), isEmpty);
+  });
+
+  test('reconnect replay of a dose log is idempotent', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+      clientEventId: 'evt-replay',
+    );
+    final sent = <String>[];
+    Future<void> send(Map<String, dynamic> write) async {
+      sent.add(write['client_event_id'] as String);
+    }
+
+    await LocalCacheService.replayPending(send);
+    await LocalCacheService.replayPending(send);
+    expect(sent, ['evt-replay']);
+    expect(await LocalCacheService.pendingWrites(), isEmpty);
+  });
+
+  test('queued SOS stays pending and unsent until backend ack', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueSos(
+      clientEventId: 'sos-offline-1',
+      patientName: 'Dad',
+    );
+    final pending = await LocalCacheService.pendingWrites();
+    expect(pending.single['kind'], 'sos');
+    expect(pending.single['status'], 'pending');
+    expect(pending.single['sent'], isNot(true));
+
+    await LocalCacheService.acknowledgeWrite('sos-offline-1');
+    expect(await LocalCacheService.pendingWrites(), isEmpty);
+  });
+
+  test('queued dose log keeps the scheduled_date recorded at log time', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.queueDoseLog(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '22:00',
+      status: 'skipped',
+      clientEventId: 'evt-midnight',
+    );
+    final pending = await LocalCacheService.pendingWrites();
+    expect(pending.single['scheduled_date'], '2026-12-28');
+  });
+
+  test('cached health data is hidden after consent withdrawal or revoke', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.saveMedications(
+      'p1',
+      [
+        {'id': 'm1', 'brand_name': 'Dolo 650'},
+      ],
+      coverage: {'coverage_percent': 100.0},
+    );
+    expect(await LocalCacheService.loadMedications('p1'), isNotEmpty);
+
+    await LocalCacheService.hideHealthCache();
+    expect(LocalCacheService.healthCacheVisible, isFalse);
+    expect(await LocalCacheService.loadMedications('p1'), isEmpty);
+    expect(await LocalCacheService.loadSchedule('p1', '2026-12-28'), isNull);
+    expect(await LocalCacheService.loadInteractions('p1'), isNull);
   });
 }

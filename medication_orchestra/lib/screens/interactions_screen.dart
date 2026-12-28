@@ -159,6 +159,17 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
     } on DioException catch (e) {
       // Network failed — keep local cache visible if we already showed it.
       final detail = e.response?.data?['detail']?.toString() ?? '';
+      if (e.response?.statusCode == 403) {
+        await LocalCacheService.hideHealthCache();
+        if (mounted) {
+          setState(() {
+            _interactions = [];
+            _error = 'Cached warnings are hidden until consent or membership is restored.';
+            _isLoading = false;
+          });
+        }
+        return;
+      }
       if (mounted && localEnvelope == null) {
         // No local cache either — show error.
         setState(() {

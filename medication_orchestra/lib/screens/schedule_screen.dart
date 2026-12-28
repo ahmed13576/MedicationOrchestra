@@ -124,6 +124,19 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       }
     } on DioException catch (e) {
       final detail = e.response?.data?['detail']?.toString() ?? '';
+      if (e.response?.statusCode == 403) {
+        await LocalCacheService.hideHealthCache();
+        await FcmService.cancelDoseReminders();
+        if (mounted) {
+          setState(() {
+            _doseTimes = [];
+            _scheduleStatus = '';
+            _error = 'Cached medicines and schedules are hidden until consent or membership is restored.';
+            _isLoading = false;
+          });
+        }
+        return;
+      }
       if (mounted && localSchedule == null) {
         setState(() {
           _error = (detail.contains('RESOURCE_EXHAUSTED') ||
