@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:medication_orchestra/screens/login_screen.dart';
 import 'package:medication_orchestra/services/local_cache_service.dart';
 import 'package:medication_orchestra/services/schedule_status.dart';
+import 'package:medication_orchestra/widgets/dose_home_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Widget tests run without Firebase: LoginScreen only touches FirebaseAuth when
@@ -194,7 +195,7 @@ void main() {
   });
 
   test('SOS and dose log flows queue pending writes and replay them', () {
-    final home = File('lib/main.dart').readAsStringSync();
+    final home = File('lib/screens/home_screen.dart').readAsStringSync();
     final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
     expect(home.contains('queueSos'), isTrue);
     expect(home.contains('replayPending'), isTrue);
@@ -215,7 +216,7 @@ void main() {
   });
 
   test('replay keeps queued writes after a recoverable 401 or 403', () {
-    final source = File('lib/main.dart').readAsStringSync();
+    final source = File('lib/screens/home_screen.dart').readAsStringSync();
     expect(source.contains('code == 401 || code == 403'), isTrue);
     expect(
       source.contains('code >= 400 && code < 500 && code != 408 && code != 429'),
@@ -292,5 +293,51 @@ void main() {
       expect(screen.contains('healthCacheEpoch'), isTrue);
       expect(screen.contains('startedAtEpoch'), isTrue);
     }
+  });
+
+  testWidgets('approved dose-schedule home shows caring-for header, tools, and SOS',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DoseHomeView(
+          profileName: 'Default',
+          onSelectProfile: () {},
+          onOpenFamily: () {},
+          scheduleBody: const Padding(
+            padding: EdgeInsets.all(24),
+            child: Text("Today's Doses"),
+          ),
+          onScan: () {},
+          onLedger: () {},
+          onInteractions: () {},
+          onFamilyTool: () {},
+          onSos: () {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Caring for'), findsOneWidget);
+    expect(find.text('Default'), findsOneWidget);
+    expect(find.text("Today's Doses"), findsOneWidget);
+    expect(find.text('Scan Meds'), findsOneWidget);
+    expect(find.text('Ledger'), findsOneWidget);
+    expect(find.text('Interactions'), findsOneWidget);
+    expect(find.text('Family'), findsOneWidget);
+    expect(find.text('EMERGENCY SOS'), findsOneWidget);
+    expect(find.textContaining('DISCLAIMER:'), findsOneWidget);
+  });
+
+  test('home and caregiver views keep fail-closed household reads', () {
+    final home = File('lib/screens/home_screen.dart').readAsStringSync();
+    final caregiver = File('lib/screens/caregiver_home_screen.dart').readAsStringSync();
+    final inbox = File('lib/screens/inbox_screen.dart').readAsStringSync();
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(home.contains("role']?.toString() == 'caregiver'"), isTrue);
+    expect(caregiver.contains('/patients/'), isTrue);
+    expect(caregiver.contains('dose-events'), isFalse);
+    expect(inbox.contains('/api/v1/sos/inbox'), isTrue);
+    expect(schedule.contains('scheduleStatusFromBackend'), isTrue);
+    expect(schedule.contains("_scheduleStatus = 'verified'"), isFalse);
   });
 }

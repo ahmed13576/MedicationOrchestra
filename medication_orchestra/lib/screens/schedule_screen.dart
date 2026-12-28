@@ -6,6 +6,7 @@ import '../config/api_config.dart';
 import '../services/fcm_service.dart';
 import '../services/local_cache_service.dart';
 import '../services/schedule_status.dart';
+import '../theme/orchestra_theme.dart';
 
 /// The daily dose timetable, produced by the deterministic solver in
 /// `backend/services/clinical_engine.py` (`POST /api/v1/schedule/generate`) and
@@ -19,7 +20,26 @@ class ScheduleScreen extends StatefulWidget {
   /// independently verified schedule per patient.
   final String profileId;
 
-  const ScheduleScreen({super.key, required this.profileId});
+  /// When true, render only the schedule body so the dose-schedule home can
+  /// own the header, tools, and SOS bar.
+  final bool embedded;
+
+  /// Caregiver reads use the household schedule endpoint and never generate
+  /// or log doses. Write tiers stay closed.
+  final String? caregiverHouseholdId;
+  final String? caregiverPatientId;
+
+  const ScheduleScreen({
+    super.key,
+    required this.profileId,
+    this.embedded = false,
+    this.caregiverHouseholdId,
+    this.caregiverPatientId,
+  });
+
+  bool get isCaregiverRead =>
+      (caregiverHouseholdId ?? '').isNotEmpty &&
+      (caregiverPatientId ?? '').isNotEmpty;
 
   @override
   State<ScheduleScreen> createState() => _ScheduleScreenState();
@@ -52,10 +72,22 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   /// True when the displayed data came from the local SharedPreferences cache.
   bool _loadedFromLocal = false;
 
+  /// Today's append-only dose log, keyed by med_id|HH:MM.
+  final Map<String, String> _loggedStatus = {};
+
   @override
   void initState() {
     super.initState();
     _generateSchedule();
+  }
+
+  @override
+  void didUpdateWidget(covariant ScheduleScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.profileId != widget.profileId ||
+        oldWidget.caregiverPatientId != widget.caregiverPatientId) {
+      _generateSchedule();
+    }
   }
 
   Future<String?> _getAuthToken() async {
@@ -86,25 +118,47 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     try {
       final token    = await _getAuthToken();
       final cacheEpoch = LocalCacheService.healthCacheEpoch;
-      final response = await _dio.post(
-        '${ApiConfig.baseUrl}/api/v1/schedule/generate',
-        queryParameters: {'profile_id': pid},
-        options: Options(
-          headers: {'Authorization': 'Bearer $token'},
-          receiveTimeout: const Duration(seconds: 90),
-        ),
-      );
+      late final Map<String, dynamic> schedule;
+      var interactionCount = 0;
 
-      final data = response.data as Map<String, dynamic>;
-      // profile_id='all' returns one schedule per patient; the caller (this
-      // screen) is scoped, so take the matching one and fall back to the only
-      // schedule when the household has a single patient.
-      final schedules = (data['schedules'] as List<dynamic>?) ?? const [];
-      final singleton = data['schedule'] as Map<String, dynamic>?;
-      final schedule = singleton ??
-          (schedules.isEmpty
-              ? <String, dynamic>{}
-              : Map<String, dynamic>.from(schedules.first as Map));
+      if (widget.isCaregiverRead) {
+        final response = await _dio.get(
+          '${ApiConfig.baseUrl}/api/v1/households/${widget.caregiverHouseholdId}'
+          '/patients/${widget.caregiverPatientId}/schedule',
+          options: Options(
+            headers: {'Authorization': 'Bearer $token'},
+            receiveTimeout: const Duration(seconds: 30),
+          ),
+        );
+        final data = response.data as Map<String, dynamic>;
+        final schedules = (data['schedules'] as List<dynamic>?) ?? const [];
+        final singleton = data['schedule'] as Map<String, dynamic>?;
+        schedule = singleton ??
+            (schedules.isEmpty
+                ? <String, dynamic>{}
+                : Map<String, dynamic>.from(schedules.first as Map));
+      } else {
+        final response = await _dio.post(
+          '${ApiConfig.baseUrl}/api/v1/schedule/generate',
+          queryParameters: {'profile_id': pid},
+          options: Options(
+            headers: {'Authorization': 'Bearer $token'},
+            receiveTimeout: const Duration(seconds: 90),
+          ),
+        );
+
+        final data = response.data as Map<String, dynamic>;
+        // profile_id='all' returns one schedule per patient; the caller (this
+        // screen) is scoped, so take the matching one and fall back to the only
+        // schedule when the household has a single patient.
+        final schedules = (data['schedules'] as List<dynamic>?) ?? const [];
+        final singleton = data['schedule'] as Map<String, dynamic>?;
+        schedule = singleton ??
+            (schedules.isEmpty
+                ? <String, dynamic>{}
+                : Map<String, dynamic>.from(schedules.first as Map));
+        interactionCount = (data['interaction_count'] as num?)?.toInt() ?? 0;
+      }
 
       // ── Step 3: Persist fresh schedule to local cache ──────────────────
       await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
@@ -113,12 +167,15 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       // The reminders are scheduled from the *verified* dose times the backend
       // just produced - never from a locally invented timetable. If nothing
       // could be scheduled the user is told, instead of assuming it happened.
-      await _scheduleReminders(schedule);
+      if (!widget.isCaregiverRead) {
+        await _scheduleReminders(schedule);
+        await _loadAdherence();
+      }
 
       if (mounted) {
         _applyScheduleData(
           schedule,
-          interactionCount: (data['interaction_count'] as num?)?.toInt() ?? 0,
+          interactionCount: interactionCount,
           cachedAt: DateTime.now(),
           fromLocal: false,
         );
@@ -162,6 +219,36 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       } else if (mounted) {
         setState(() => _isLoading = false);
       }
+    }
+  }
+
+  Future<void> _loadAdherence() async {
+    if (widget.profileId.isEmpty ||
+        widget.profileId == 'all' ||
+        widget.profileId == 'default') {
+      return;
+    }
+    try {
+      final token = await _getAuthToken();
+      final response = await _dio.get(
+        '${ApiConfig.baseUrl}/api/v1/profiles/${widget.profileId}/adherence',
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      final events = (response.data['events'] as List<dynamic>? ?? [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      _loggedStatus.clear();
+      for (final event in events) {
+        if (event['scheduled_date']?.toString() != today) continue;
+        final medId = event['med_id']?.toString() ?? '';
+        final time = event['scheduled_time']?.toString() ?? '';
+        final status = event['status']?.toString() ?? '';
+        if (medId.isEmpty || time.isEmpty || status.isEmpty) continue;
+        _loggedStatus['$medId|$time'] = status;
+      }
+    } catch (_) {
+      // Adherence is additive display. A failed read must not invent taken.
     }
   }
 
@@ -221,7 +308,12 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     required String scheduledTime,
     required String status,
   }) async {
-    if (medId.isEmpty || widget.profileId == 'all') return;
+    if (medId.isEmpty ||
+        widget.profileId == 'all' ||
+        widget.profileId == 'default' ||
+        widget.isCaregiverRead) {
+      return;
+    }
     final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
     final clientEventId = 'd${DateTime.now().microsecondsSinceEpoch}';
     try {
@@ -239,6 +331,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
       if (!mounted) return;
+      setState(() => _loggedStatus['$medId|$scheduledTime'] = status);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Dose logged as $status.')),
       );
@@ -271,19 +364,70 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     }
   }
 
+  Future<void> _logSlot({
+    required List<Map<String, dynamic>> meds,
+    required String scheduledTime,
+    required String status,
+  }) async {
+    for (final med in meds) {
+      await _logDose(
+        medId: med['med_id']?.toString() ?? '',
+        scheduledTime: scheduledTime,
+        status: status,
+      );
+    }
+  }
+
   /// Formats a [DateTime] as "5 Jul, 2:34 PM" for the cache banner.
   String _formatCacheTime(DateTime dt) =>
-      DateFormat('d MMM, h:mm a').format(dt);
+      DateFormat('h:mm a').format(dt);
+
+  String _displayTime(String raw) {
+    final parts = raw.split(':');
+    if (parts.length < 2) return raw;
+    final hour = int.tryParse(parts[0]);
+    final minute = int.tryParse(parts[1]);
+    if (hour == null || minute == null) return raw;
+    return DateFormat('h:mm a').format(DateTime(2026, 1, 1, hour, minute));
+  }
+
+  bool _isUpcoming(String raw) {
+    final parts = raw.split(':');
+    if (parts.length < 2) return false;
+    final hour = int.tryParse(parts[0]);
+    final minute = int.tryParse(parts[1]);
+    if (hour == null || minute == null) return false;
+    final now = DateTime.now();
+    final slot = DateTime(now.year, now.month, now.day, hour, minute);
+    return slot.isAfter(now);
+  }
+
+  String _slotStatus(String time, List<Map<String, dynamic>> meds) {
+    if (meds.isEmpty) return _isUpcoming(time) ? 'upcoming' : 'pending';
+    final statuses = meds
+        .map((med) => _loggedStatus['${med['med_id']}|$time'])
+        .whereType<String>()
+        .toList();
+    if (statuses.length == meds.length && statuses.every((s) => s == 'taken')) {
+      return 'taken';
+    }
+    if (statuses.length == meds.length && statuses.every((s) => s == 'skipped')) {
+      return 'skipped';
+    }
+    return _isUpcoming(time) ? 'upcoming' : 'pending';
+  }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.embedded) {
+      return _buildBody();
+    }
     return Scaffold(
+      backgroundColor: OrchestraTheme.canvas,
       appBar: AppBar(
         title: const Text('Dose Schedule'),
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
           IconButton(
-            key: const Key('schedule_refresh_button'),
             icon: const Icon(Icons.refresh),
             tooltip: 'Regenerate schedule',
             onPressed: _isLoading ? null : _generateSchedule,
@@ -295,21 +439,18 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   Widget _buildBody() {
-    if (_isLoading) {
-      return const Center(
+    if (_isLoading && _doseTimes.isEmpty && _error == null) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 48, horizontal: 32),
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            CircularProgressIndicator(),
+            CircularProgressIndicator(color: OrchestraTheme.forestButton),
             SizedBox(height: 20),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 32),
-              child: Text(
-                'Building your dose schedule…\n'
-                'Every dose is checked for interactions and the gaps between them.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 14, color: Colors.grey),
-              ),
+            Text(
+              'Building your dose schedule…\n'
+              'Every dose is checked for interactions and the gaps between them.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 16, color: OrchestraTheme.muted),
             ),
           ],
         ),
@@ -317,297 +458,270 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     }
 
     if (_error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.error_outline, size: 56, color: Colors.red),
-              const SizedBox(height: 16),
-              Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 14),
-              ),
-              const SizedBox(height: 24),
-              ElevatedButton.icon(
-                key: const Key('schedule_retry_button'),
-                onPressed: _generateSchedule,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Try Again'),
-              ),
-            ],
-          ),
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          children: [
+            const Icon(Icons.error_outline, size: 56, color: Colors.red),
+            const SizedBox(height: 16),
+            Text(
+              _error!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 16),
+            ),
+            const SizedBox(height: 24),
+            ElevatedButton.icon(
+              key: const Key('schedule_retry_button'),
+              onPressed: _generateSchedule,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Try Again'),
+            ),
+          ],
         ),
       );
     }
 
-    if (_doseTimes.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.schedule, size: 56, color: Colors.grey),
-              const SizedBox(height: 16),
-              const Text(
-                'No schedule generated yet.\nScan your medications first, then come back here.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 14, color: Colors.grey),
-              ),
-              const SizedBox(height: 24),
-              OutlinedButton.icon(
-                onPressed: _generateSchedule,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Try Again'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return ListView(
-      padding: const EdgeInsets.all(16),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // ── Cache status banner ───────────────────────────────────────────────
-        if (_cachedAt != null)
-          Container(
-            margin: const EdgeInsets.only(bottom: 12),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: _loadedFromLocal
-                  ? Colors.orange.shade50
-                  : Colors.green.shade50,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: _loadedFromLocal
-                    ? Colors.orange.shade200
-                    : Colors.green.shade200,
+        _buildStatusBanner(),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                "Today's Doses",
+                style: TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.w800,
+                  color: OrchestraTheme.forest,
+                ),
               ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  _loadedFromLocal ? Icons.wifi_off : Icons.check_circle,
-                  size: 14,
-                  color: _loadedFromLocal
-                      ? Colors.orange.shade700
-                      : Colors.green.shade700,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  _loadedFromLocal
-                      ? 'Showing cached schedule from ${_formatCacheTime(_cachedAt!)}'
-                      : 'Updated ${_formatCacheTime(_cachedAt!)}',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: _loadedFromLocal
-                        ? Colors.orange.shade800
-                        : Colors.green.shade800,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        // ── Solver status ─────────────────────────────────────────────────────
-        // 'verified' means an independent pass re-checked every required gap;
-        // 'partial' means at least one dose is in the banner above.
-        if (_scheduleStatus.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Row(
-              children: [
-                Icon(
-                  _scheduleStatus == 'verified'
-                      ? Icons.verified_outlined
-                      : Icons.report_problem_outlined,
-                  size: 14,
-                  color: _scheduleStatus == 'verified'
-                      ? Colors.green.shade700
-                      : Colors.orange.shade800,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  _scheduleStatus == 'verified'
-                      ? 'Every dose was placed and re-checked'
-                      : 'Schedule is $_scheduleStatus - see the notes above',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: _scheduleStatus == 'verified'
-                        ? Colors.green.shade800
-                        : Colors.orange.shade900,
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-        // ── Interaction warning banner ────────────────────────────────────────
-        if (_interactionCount > 0)
-          Container(
-            padding: const EdgeInsets.all(12),
-            margin: const EdgeInsets.only(bottom: 12),
-            decoration: BoxDecoration(
-              color: Colors.orange.shade50,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.orange.shade300),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.warning_amber_rounded,
-                    color: Colors.orange.shade700, size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '$_interactionCount interaction(s) detected. Schedule has been adjusted for safety.',
-                    style: TextStyle(
-                        color: Colors.orange.shade800, fontSize: 13),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-        // ── Doses the solver could not place ──────────────────────────────────
-        // Rendered before anything reassuring: a medicine missing from the
-        // timetable is the most important thing on this screen.
-        if (_unscheduled.isNotEmpty)
-          Container(
-            width: double.infinity,
-            key: const Key('unscheduled_banner'),
-            margin: const EdgeInsets.only(bottom: 12),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.red.shade50,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.red.shade300),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.error_outline, size: 18, color: Colors.red.shade800),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '${_unscheduled.length} medicine(s) could not be placed safely',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: Colors.red.shade900,
-                          fontSize: 13,
+              const SizedBox(height: 16),
+              if (_scheduleStatus.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _scheduleStatus == 'verified'
+                            ? Icons.verified_outlined
+                            : Icons.report_problem_outlined,
+                        size: 18,
+                        color: _scheduleStatus == 'verified'
+                            ? OrchestraTheme.forestButton
+                            : Colors.orange.shade800,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _scheduleStatus == 'verified'
+                              ? 'Every dose was placed and re-checked'
+                              : 'Schedule is $_scheduleStatus - see the notes below',
+                          style: TextStyle(
+                            fontSize: 14,
+                            color: _scheduleStatus == 'verified'
+                                ? OrchestraTheme.forestText
+                                : Colors.orange.shade900,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                ..._unscheduled.map((entry) {
-                  final name = entry['med_name']?.toString() ?? 'A medicine';
-                  final reason = entry['reason']?.toString() ?? '';
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      reason == 'no_safe_slot_available'
-                          ? '$name - no time of day could keep it far enough from '
-                              'the other medicines. Ask your doctor or pharmacist.'
-                          : '$name - $reason',
-                      style: TextStyle(fontSize: 12, color: Colors.red.shade900),
-                    ),
-                  );
-                }),
-              ],
-            ),
-          ),
-
-        // ── Reminder banner ───────────────────────────────────────────────────
-        Container(
-          width: double.infinity,
-          margin: const EdgeInsets.only(bottom: 12),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: _remindersScheduled > 0
-                ? Colors.blue.shade50
-                : Colors.orange.shade50,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                _remindersScheduled > 0
-                    ? Icons.notifications_active_outlined
-                    : Icons.notifications_off_outlined,
-                size: 18,
-                color: _remindersScheduled > 0
-                    ? Colors.blue.shade700
-                    : Colors.orange.shade800,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  _remindersScheduled > 0
-                      ? 'Reminders set for $_remindersScheduled dose time(s) on this phone.'
-                      : 'Reminders are not set on this phone - allow notifications to be '
-                          'reminded at these times.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: _remindersScheduled > 0
-                        ? Colors.blue.shade900
-                        : Colors.orange.shade900,
+                    ],
                   ),
                 ),
-              ),
+              if (_interactionCount > 0)
+                _noteBox(
+                  color: Colors.orange.shade50,
+                  border: Colors.orange.shade300,
+                  child: Text(
+                    '$_interactionCount interaction(s) detected. Schedule has been adjusted for safety.',
+                    style: TextStyle(color: Colors.orange.shade800, fontSize: 14),
+                  ),
+                ),
+              if (_unscheduled.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  key: const Key('unscheduled_banner'),
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.red.shade50,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: Colors.red.shade300),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${_unscheduled.length} medicine(s) could not be placed safely',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: Colors.red.shade900,
+                          fontSize: 15,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      ..._unscheduled.map((entry) {
+                        final name = entry['med_name']?.toString() ?? 'A medicine';
+                        final reason = entry['reason']?.toString() ?? '';
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            reason == 'no_safe_slot_available'
+                                ? '$name - no time of day could keep it far enough from '
+                                    'the other medicines. Ask your doctor or pharmacist.'
+                                : '$name - $reason',
+                            style: TextStyle(fontSize: 14, color: Colors.red.shade900),
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              if (!widget.isCaregiverRead)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: _remindersScheduled > 0
+                        ? OrchestraTheme.forestSoft
+                        : Colors.orange.shade50,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Text(
+                    _remindersScheduled > 0
+                        ? 'Reminders set for $_remindersScheduled dose time(s) on this phone.'
+                        : 'Reminders are not set on this phone - allow notifications to be '
+                            'reminded at these times.',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: _remindersScheduled > 0
+                          ? OrchestraTheme.forest
+                          : Colors.orange.shade900,
+                    ),
+                  ),
+                ),
+              if (_doseTimes.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Column(
+                    children: [
+                      const Text(
+                        'No schedule generated yet.\nScan your medications first, then come back here.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 16, color: OrchestraTheme.muted),
+                      ),
+                      const SizedBox(height: 16),
+                      OutlinedButton.icon(
+                        onPressed: _generateSchedule,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Try Again'),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                ..._doseTimes.asMap().entries.map((entry) {
+                  return _buildDoseTimeCard(entry.key, entry.value);
+                }),
+              if (_safetyNotes.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                ExpansionTile(
+                  key: const Key('safety_notes_tile'),
+                  title: const Text(
+                    'Safety Notes',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  leading: const Icon(Icons.info_outline, color: OrchestraTheme.forestButton),
+                  children: _safetyNotes
+                      .map((note) => Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text('• ',
+                                    style: TextStyle(
+                                        color: OrchestraTheme.forestButton,
+                                        fontWeight: FontWeight.bold)),
+                                Expanded(child: Text(note)),
+                              ],
+                            ),
+                          ))
+                      .toList(),
+                ),
+              ],
             ],
           ),
         ),
+      ],
+    );
+  }
 
-        // Dose time cards
-        ..._doseTimes.asMap().entries.map((entry) {
-          return _buildDoseTimeCard(entry.key, entry.value);
-        }),
+  Widget _noteBox({
+    required Color color,
+    required Color border,
+    required Widget child,
+  }) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: border),
+      ),
+      child: child,
+    );
+  }
 
-        // Safety notes
-        if (_safetyNotes.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          ExpansionTile(
-            key: const Key('safety_notes_tile'),
-            title: const Text(
-              'Safety Notes',
-              style: TextStyle(fontWeight: FontWeight.w600),
+  Widget _buildStatusBanner() {
+    final offline = _loadedFromLocal;
+    final text = _cachedAt == null
+        ? (offline ? 'Showing cached schedule' : 'Schedule not updated yet')
+        : offline
+            ? 'Showing cached schedule from ${_formatCacheTime(_cachedAt!)}'
+            : 'Updated today at ${_formatCacheTime(_cachedAt!)}';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+      decoration: BoxDecoration(
+        color: offline ? Colors.orange.shade50 : OrchestraTheme.forestSoft,
+        border: Border(
+          bottom: BorderSide(
+            color: offline ? Colors.orange.shade100 : OrchestraTheme.forestBanner,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            offline ? Icons.wifi_off : Icons.check_circle_outline,
+            color: offline ? Colors.orange.shade800 : OrchestraTheme.forestButton,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w500,
+                color: offline ? Colors.orange.shade900 : OrchestraTheme.forestText,
+              ),
             ),
-            leading:
-                const Icon(Icons.info_outline, color: Color(0xFF1A73E8)),
-            children: _safetyNotes
-                .map((note) => Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text('• ',
-                              style: TextStyle(
-                                  color: Color(0xFF1A73E8),
-                                  fontWeight: FontWeight.bold)),
-                          Expanded(child: Text(note)),
-                        ],
-                      ),
-                    ))
-                .toList(),
+          ),
+          IconButton(
+            key: const Key('schedule_refresh_button'),
+            onPressed: _isLoading ? null : _generateSchedule,
+            icon: Icon(
+              Icons.refresh,
+              color: offline ? Colors.orange.shade800 : OrchestraTheme.forestButton,
+            ),
           ),
         ],
-
-        const SizedBox(height: 16),
-        const Text(
-          'This schedule is built by a fixed set of clinical rules from your medication list, '
-          'and independently re-checked before it is shown. Always consult your doctor before '
-          'changing your medication routine.',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 11, color: Colors.grey),
-        ),
-        const SizedBox(height: 16),
-      ],
+      ),
     );
   }
 
@@ -617,150 +731,225 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final meds = (doseTime['medications'] as List<dynamic>? ?? [])
         .map((e) => Map<String, dynamic>.from(e as Map))
         .toList();
+    final status = _slotStatus(time, meds);
+    final upcoming = status == 'upcoming';
+    final canLog = !widget.isCaregiverRead &&
+        widget.profileId != 'all' &&
+        widget.profileId != 'default' &&
+        status == 'pending';
 
-    return Card(
-      key: Key('dose_time_card_$index'),
-      margin: const EdgeInsets.only(bottom: 12),
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Time header
-          Container(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            decoration: const BoxDecoration(
-              color: Color(0xFF1A73E8),
-              borderRadius:
-                  BorderRadius.vertical(top: Radius.circular(12)),
+    Color chipBg;
+    Color chipFg;
+    String chipLabel;
+    switch (status) {
+      case 'taken':
+        chipBg = OrchestraTheme.forestSoft;
+        chipFg = OrchestraTheme.forest;
+        chipLabel = 'TAKEN';
+      case 'skipped':
+        chipBg = OrchestraTheme.upcomingBg;
+        chipFg = OrchestraTheme.upcomingFg;
+        chipLabel = 'SKIPPED';
+      case 'upcoming':
+        chipBg = OrchestraTheme.upcomingBg;
+        chipFg = OrchestraTheme.upcomingFg;
+        chipLabel = 'UPCOMING';
+      case 'pending':
+        chipBg = OrchestraTheme.pendingBg;
+        chipFg = OrchestraTheme.pendingFg;
+        chipLabel = 'PENDING';
+      default:
+        chipBg = OrchestraTheme.upcomingBg;
+        chipFg = OrchestraTheme.upcomingFg;
+        chipLabel = status.toUpperCase();
+    }
+
+    return Opacity(
+      opacity: upcoming ? 0.7 : 1,
+      child: Container(
+        key: Key('dose_time_card_$index'),
+        margin: const EdgeInsets.only(bottom: 20),
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(color: OrchestraTheme.line),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x0A0F172A),
+              blurRadius: 8,
+              offset: Offset(0, 1),
             ),
-            child: Row(
+          ],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(Icons.access_time, color: Colors.white, size: 18),
-                const SizedBox(width: 8),
-                Text(
-                  time,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
-                  ),
-                ),
-                const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.9),
-                        fontSize: 13),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Medication list for this time slot
-          ...meds.asMap().entries.map((me) {
-            final med = me.value;
-            final medName = med['med_name']?.toString() ?? '';
-            final dose = med['dose']?.toString() ?? '';
-            final instruction = med['instruction']?.toString() ?? '';
-            final warning = med['interaction_warning']?.toString();
-
-            return Padding(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (me.key > 0) const Divider(height: 1),
-                  if (me.key > 0) const SizedBox(height: 10),
-                  Row(
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Icon(Icons.medication,
-                          size: 18, color: Color(0xFF1A73E8)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              medName,
-                              style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 14),
-                            ),
-                            if (dose.isNotEmpty)
-                              Text(dose,
-                                  style: const TextStyle(
-                                      fontSize: 13,
-                                      color: Colors.black87)),
-                            if (instruction.isNotEmpty)
-                              Text(
-                                instruction,
-                                style: const TextStyle(
-                                    fontSize: 12, color: Colors.grey),
-                              ),
-                          ],
+                      Text(
+                        _displayTime(time),
+                        style: const TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w800,
+                          color: OrchestraTheme.ink,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        label,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          color: OrchestraTheme.muted,
                         ),
                       ),
                     ],
                   ),
-                  if (widget.profileId != 'all')
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Wrap(
-                        spacing: 8,
-                        children: [
-                          TextButton(
-                            key: Key('dose_taken_${med['med_id']}_$time'),
-                            onPressed: () => _logDose(
-                              medId: med['med_id']?.toString() ?? '',
-                              scheduledTime: time,
-                              status: 'taken',
-                            ),
-                            child: const Text('Taken'),
-                          ),
-                          TextButton(
-                            key: Key('dose_skipped_${med['med_id']}_$time'),
-                            onPressed: () => _logDose(
-                              medId: med['med_id']?.toString() ?? '',
-                              scheduledTime: time,
-                              status: 'skipped',
-                            ),
-                            child: const Text('Skipped'),
-                          ),
-                        ],
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: chipBg,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    chipLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.6,
+                      color: chipFg,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            ...meds.map((med) {
+              final medName = med['med_name']?.toString() ?? '';
+              final dose = med['dose']?.toString() ?? '';
+              final instruction = med['instruction']?.toString() ?? '';
+              final warning = med['interaction_warning']?.toString();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 12,
+                      height: 12,
+                      margin: const EdgeInsets.only(top: 8),
+                      decoration: BoxDecoration(
+                        color: upcoming
+                            ? const Color(0xFFCBD5E1)
+                            : const Color(0xFF10B981),
+                        shape: BoxShape.circle,
                       ),
                     ),
-                  // Interaction warning chip
-                  if (warning != null && warning.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Wrap(
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Chip(
-                            label: Text(
-                              '⚠️ $warning',
+                          Text(
+                            medName,
+                            style: const TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w800,
+                              color: OrchestraTheme.ink,
+                            ),
+                          ),
+                          if (dose.isNotEmpty || instruction.isNotEmpty)
+                            Text(
+                              [dose, instruction]
+                                  .where((part) => part.isNotEmpty)
+                                  .join(' • '),
                               style: const TextStyle(
-                                  fontSize: 11, color: Colors.orange),
+                                fontSize: 16,
+                                color: Color(0xFF475569),
+                              ),
                             ),
-                            backgroundColor: Colors.orange.shade50,
-                            side: BorderSide(color: Colors.orange.shade300),
-                            padding: EdgeInsets.zero,
-                            visualDensity: VisualDensity.compact,
-                          ),
+                          if (warning != null && warning.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Text(
+                                warning,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: Colors.orange.shade800,
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),
+                  ],
+                ),
+              );
+            }),
+            if (canLog) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton(
+                      key: Key('dose_taken_slot_$time'),
+                      onPressed: () => _logSlot(
+                        meds: meds,
+                        scheduledTime: time,
+                        status: 'taken',
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: OrchestraTheme.forestButton,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        textStyle: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      child: const Text('Log as Taken'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  ElevatedButton(
+                    key: Key('dose_skipped_slot_$time'),
+                    onPressed: () => _logSlot(
+                      meds: meds,
+                      scheduledTime: time,
+                      status: 'skipped',
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFFF1F5F9),
+                      foregroundColor: const Color(0xFF475569),
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 22,
+                        vertical: 16,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      textStyle: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    child: const Text('Skip'),
+                  ),
                 ],
               ),
-            );
-          }),
-          const SizedBox(height: 4),
-        ],
+            ],
+          ],
+        ),
       ),
     );
   }

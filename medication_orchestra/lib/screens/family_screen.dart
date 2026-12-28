@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../config/api_config.dart';
+import 'inbox_screen.dart';
 
 /// Household linking by invite. Device tokens are never pasted here.
 class FamilyScreen extends StatefulWidget {
@@ -299,35 +300,53 @@ class _FamilyScreenState extends State<FamilyScreen> {
         .toList();
 
     if (_caregivers.isEmpty && pending.isEmpty) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.family_restroom, size: 64, color: Colors.grey),
-              SizedBox(height: 16),
-              Text(
-                'No linked caregivers yet.',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                textAlign: TextAlign.center,
-              ),
-              SizedBox(height: 8),
-              Text(
-                'Tap + to create or accept an invite.\n'
-                'A caregiver can read records only after you approve the link.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey, fontSize: 14),
-              ),
-            ],
+      return ListView(
+        padding: const EdgeInsets.all(24),
+        children: [
+          ListTile(
+            key: const Key('family_inbox_tile'),
+            leading: const Icon(Icons.inbox_outlined),
+            title: const Text('SOS inbox'),
+            subtitle: const Text(
+              'The inbox row is the record. A missing push is not delivery.',
+            ),
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const InboxScreen()),
+            ),
           ),
-        ),
+          const SizedBox(height: 32),
+          const Icon(Icons.family_restroom, size: 64, color: Colors.grey),
+          const SizedBox(height: 16),
+          const Text(
+            'No linked caregivers yet.',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Tap + to create or accept an invite.\n'
+            'A caregiver can read records only after you approve the link.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.grey, fontSize: 14),
+          ),
+        ],
       );
     }
 
     return ListView(
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
+        ListTile(
+          key: const Key('family_inbox_tile'),
+          leading: const Icon(Icons.inbox_outlined),
+          title: const Text('SOS inbox'),
+          subtitle: const Text('The inbox row is the record. A missing push is not delivery.'),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const InboxScreen()),
+          ),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
           child: Text(
