@@ -137,6 +137,7 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
           <Map<String, dynamic>>[];
 
       // ── Step 3: Persist fresh data to local cache (with the ledger) ───────
+      await LocalCacheService.showHealthCache();
       await LocalCacheService.saveInteractions(
         pid,
         rawList as List<dynamic>? ?? [],

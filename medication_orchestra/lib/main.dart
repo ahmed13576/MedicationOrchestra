@@ -10,6 +10,7 @@ import 'screens/medications_screen.dart';
 import 'screens/schedule_screen.dart';
 import 'screens/family_screen.dart';
 import 'services/fcm_service.dart';
+import 'services/local_cache_service.dart';
 import 'config/api_config.dart';
 import 'screens/login_screen.dart';
 import 'screens/about_screen.dart';
@@ -81,6 +82,44 @@ class _HomeScreenState extends State<HomeScreen> {
     _loadProfiles().then((_) => _ensureDefaultProfile());
     // Initialize FCM — fire and forget, never blocks the UI
     FcmService.initialize(_dio, ApiConfig.baseUrl);
+    _replayPendingWrites();
+  }
+
+  Future<void> _replayPendingWrites() async {
+    try {
+      final token = await _getAuthToken();
+      await LocalCacheService.replayPending((write) async {
+        final kind = write['kind']?.toString() ?? '';
+        if (kind == 'sos') {
+          await _dio.post(
+            '${ApiConfig.baseUrl}/api/v1/sos/alert',
+            data: {
+              'alert_id': write['alert_id'] ?? '',
+              'patient_name': write['patient_name'] ?? '',
+              'client_event_id': write['client_event_id'] ?? '',
+            },
+            options: Options(headers: {'Authorization': 'Bearer $token'}),
+          );
+          return;
+        }
+        if (kind == 'dose_event') {
+          await _dio.post(
+            '${ApiConfig.baseUrl}/api/v1/dose-events',
+            data: {
+              'profile_id': write['profile_id'],
+              'med_id': write['med_id'],
+              'scheduled_date': write['scheduled_date'],
+              'scheduled_time': write['scheduled_time'],
+              'status': write['dose_status'],
+              'client_event_id': write['client_event_id'],
+            },
+            options: Options(headers: {'Authorization': 'Bearer $token'}),
+          );
+        }
+      });
+    } catch (_) {
+      // Stay pending until a later reconnect succeeds.
+    }
   }
 
   /// Guarantee at least one real profile exists.
@@ -669,6 +708,9 @@ class _HomeScreenState extends State<HomeScreen> {
   /// The delivery outcome is reported to the user verbatim: "sent to everyone"
   /// is only shown when everyone was actually reached.
   Future<void> _showSosDialog() async {
+    var sosAttempted = false;
+    var clientEventId = '';
+    var alertId = '';
     try {
       final token = await _getAuthToken();
       final resp = await _dio.get(
@@ -711,11 +753,15 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       if (confirmed != true || !mounted) return;
 
+      clientEventId = 'sos-${DateTime.now().microsecondsSinceEpoch}';
+      alertId = top['id']?.toString() ?? '';
+      sosAttempted = true;
       final sos = await _dio.post(
         '${ApiConfig.baseUrl}/api/v1/sos/alert',
         data: {
-          'alert_id': top['id'] ?? '',
+          'alert_id': alertId,
           'patient_name': _activeProfileName,
+          'client_event_id': clientEventId,
         },
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
@@ -731,6 +777,24 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     } on DioException catch (e) {
+      if (sosAttempted && e.response == null) {
+        await LocalCacheService.queueSos(
+          clientEventId: clientEventId,
+          patientName: _activeProfileName,
+          alertId: alertId,
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'SOS is pending, not sent. It will be recorded when the phone reconnects.',
+            ),
+            backgroundColor: Colors.red,
+            duration: Duration(seconds: 8),
+          ),
+        );
+        return;
+      }
       if (!mounted) return;
       final detail = e.response?.data?['detail']?.toString();
       ScaffoldMessenger.of(context).showSnackBar(

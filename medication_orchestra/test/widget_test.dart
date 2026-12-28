@@ -167,4 +167,50 @@ void main() {
     expect(await LocalCacheService.loadSchedule('p1', '2026-12-28'), isNull);
     expect(await LocalCacheService.loadInteractions('p1'), isNull);
   });
+
+  test('health cache is shown again after a later successful consent check', () async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalCacheService.saveMedications(
+      'p1',
+      [
+        {'id': 'm1', 'brand_name': 'Dolo 650'},
+      ],
+    );
+    await LocalCacheService.hideHealthCache();
+    expect(await LocalCacheService.loadMedications('p1'), isEmpty);
+
+    await LocalCacheService.showHealthCache();
+    expect(LocalCacheService.healthCacheVisible, isTrue);
+    expect(await LocalCacheService.loadMedications('p1'), isNotEmpty);
+  });
+
+  test('schedule screen does not cancel reminders merely because cache is shown', () {
+    final screen = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(screen.contains('fromLocal: true'), isTrue);
+    expect(
+      screen.contains('await FcmService.cancelDoseReminders();\n    }'),
+      isFalse,
+    );
+  });
+
+  test('SOS and dose log flows queue pending writes and replay them', () {
+    final home = File('lib/main.dart').readAsStringSync();
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(home.contains('queueSos'), isTrue);
+    expect(home.contains('replayPending'), isTrue);
+    expect(schedule.contains('queueDoseLog'), isTrue);
+  });
+
+  test('medicine list screen reads and writes the medication cache', () {
+    final screen = File('lib/screens/medications_screen.dart').readAsStringSync();
+    expect(screen.contains('saveMedications'), isTrue);
+    expect(screen.contains('loadMedications'), isTrue);
+  });
+
+  test('family screen lists approved caregivers rather than old SOS contacts', () {
+    final screen = File('lib/screens/family_screen.dart').readAsStringSync();
+    expect(screen.contains('/api/v1/family'), isFalse);
+    expect(screen.contains('/api/v1/households/current'), isTrue);
+    expect(screen.contains('Approve'), isTrue);
+  });
 }

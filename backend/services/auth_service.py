@@ -26,6 +26,7 @@ _DEV_USER = "dev-user-123"
 #: Cloud Run refuses. Production token verification never reads this map.
 _DEV_TOKEN_UIDS = {
     "caregiver-token": "dev-caregiver-456",
+    "other-token": "dev-other-789",
 }
 
 

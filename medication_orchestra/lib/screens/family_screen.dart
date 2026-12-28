@@ -16,7 +16,8 @@ class _FamilyScreenState extends State<FamilyScreen> {
 
   bool _isLoading = true;
   String? _error;
-  List<Map<String, dynamic>> _members = [];
+  List<Map<String, dynamic>> _caregivers = [];
+  List<Map<String, dynamic>> _invites = [];
 
   @override
   void initState() {
@@ -40,68 +41,50 @@ class _FamilyScreenState extends State<FamilyScreen> {
     try {
       final token = await _getAuthToken();
       final resp = await _dio.get(
-        '${ApiConfig.baseUrl}/api/v1/family',
+        '${ApiConfig.baseUrl}/api/v1/households/current',
         options: Options(
           headers: {'Authorization': 'Bearer $token'},
           receiveTimeout: const Duration(seconds: 10),
         ),
       );
       final data = resp.data as Map<String, dynamic>;
-      final list = (data['members'] as List<dynamic>? ?? [])
+      final caregivers = (data['caregivers'] as List<dynamic>? ?? [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      final invites = (data['invites'] as List<dynamic>? ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
       setState(() {
-        _members = list;
+        _caregivers = caregivers;
+        _invites = invites;
         _isLoading = false;
       });
     } catch (e) {
       setState(() {
-        _error = 'Failed to load family contacts: $e';
+        _error = 'Failed to load linked caregivers: $e';
         _isLoading = false;
       });
     }
   }
 
-  Future<void> _deleteMember(String memberId, String name) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Remove Contact'),
-        content: Text('Remove "$name" from SOS contacts?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            key: Key('confirm_delete_member_$memberId'),
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
+  Future<void> _revokeMember(String memberUid) async {
     try {
       final token = await _getAuthToken();
-      await _dio.delete(
-        '${ApiConfig.baseUrl}/api/v1/family/$memberId',
+      final current = await _dio.get(
+        '${ApiConfig.baseUrl}/api/v1/households/current',
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
-      setState(() {
-        _members.removeWhere((m) => m['member_id'] == memberId);
-      });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('"$name" removed from SOS contacts.')),
-        );
-      }
+      final householdId = current.data['household_id']?.toString() ?? '';
+      if (householdId.isEmpty) return;
+      await _dio.post(
+        '${ApiConfig.baseUrl}/api/v1/households/$householdId/members/$memberUid/revoke',
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      await _loadMembers();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to remove contact: $e')),
+        SnackBar(content: Text('Failed to revoke caregiver: $e')),
       );
     }
   }
@@ -269,7 +252,7 @@ class _FamilyScreenState extends State<FamilyScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Family SOS Contacts'),
+        title: const Text('Linked caregivers'),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
       ),
       floatingActionButton: FloatingActionButton(
@@ -310,7 +293,12 @@ class _FamilyScreenState extends State<FamilyScreen> {
       );
     }
 
-    if (_members.isEmpty) {
+    final pending = _invites
+        .where((row) =>
+            row['status'] == 'pending' || row['status'] == 'accepted')
+        .toList();
+
+    if (_caregivers.isEmpty && pending.isEmpty) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(32),
@@ -337,52 +325,59 @@ class _FamilyScreenState extends State<FamilyScreen> {
       );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return ListView(
+      padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
           child: Text(
-            '${_members.length} contact(s) will receive SOS alerts',
+            '${_caregivers.length} approved caregiver(s) will receive SOS alerts',
             style: const TextStyle(fontSize: 13, color: Colors.grey),
           ),
         ),
-        Expanded(
-          child: ListView.separated(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            itemCount: _members.length,
-            separatorBuilder: (_, __) => const Divider(height: 1),
-            itemBuilder: (ctx, i) {
-              final member = _members[i];
-              final id = member['member_id']?.toString() ?? '';
-              final name = member['name']?.toString() ?? 'Unknown';
-
-              return ListTile(
-                key: Key('family_member_tile_$id'),
-                leading: CircleAvatar(
-                  backgroundColor: const Color(0xFFE8F0FE),
-                  child: Text(
-                    name.isNotEmpty ? name[0].toUpperCase() : '?',
-                    style: const TextStyle(
-                      color: Color(0xFF1A73E8),
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-                title: Text(name,
-                    style: const TextStyle(fontWeight: FontWeight.w600)),
-                subtitle: const Text('SOS contact',
-                    style: TextStyle(fontSize: 12, color: Colors.grey)),
-                trailing: IconButton(
-                  key: Key('delete_member_btn_$id'),
-                  icon: const Icon(Icons.delete_outline, color: Colors.red),
-                  tooltip: 'Remove contact',
-                  onPressed: () => _deleteMember(id, name),
-                ),
-              );
-            },
+        ..._caregivers.map((member) {
+          final id = member['uid']?.toString() ?? '';
+          return ListTile(
+            key: Key('caregiver_tile_$id'),
+            leading: const CircleAvatar(
+              backgroundColor: Color(0xFFE8F0FE),
+              child: Icon(Icons.person, color: Color(0xFF1A73E8)),
+            ),
+            title: Text(id, style: const TextStyle(fontWeight: FontWeight.w600)),
+            subtitle: const Text('Approved caregiver',
+                style: TextStyle(fontSize: 12, color: Colors.grey)),
+            trailing: IconButton(
+              key: Key('revoke_member_btn_$id'),
+              icon: const Icon(Icons.link_off, color: Colors.red),
+              tooltip: 'Revoke caregiver',
+              onPressed: () => _revokeMember(id),
+            ),
+          );
+        }),
+        if (pending.isNotEmpty)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+            child: Text(
+              'Invites waiting for accept or approval',
+              style: TextStyle(fontSize: 13, color: Colors.grey),
+            ),
           ),
-        ),
+        ...pending.map((invite) {
+          final inviteId = invite['invite_id']?.toString() ?? '';
+          final status = invite['status']?.toString() ?? '';
+          return ListTile(
+            key: Key('invite_tile_$inviteId'),
+            title: Text(inviteId, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text('Status: $status'),
+            trailing: status == 'accepted'
+                ? TextButton(
+                    key: Key('approve_invite_$inviteId'),
+                    onPressed: () => _approveInvite(inviteId),
+                    child: const Text('Approve'),
+                  )
+                : null,
+          );
+        }),
       ],
     );
   }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../config/api_config.dart';
+import '../services/local_cache_service.dart';
 
 /// Displays the medication ledger for a specific household profile.
 ///
@@ -45,6 +46,15 @@ class _MedicationsScreenState extends State<MedicationsScreen> {
       _isLoading = true;
       _error = null;
     });
+    final cached = await LocalCacheService.loadMedications(widget.profileId);
+    if (cached.isNotEmpty && mounted) {
+      setState(() {
+        _medications = cached
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        _isLoading = false;
+      });
+    }
     try {
       final token = await _getAuthToken();
       final response = await _dio.get(
@@ -58,19 +68,35 @@ class _MedicationsScreenState extends State<MedicationsScreen> {
       final list = (data['medications'] as List<dynamic>? ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
+      await LocalCacheService.showHealthCache();
+      await LocalCacheService.saveMedications(widget.profileId, list);
       setState(() {
         _medications = list;
         _isLoading = false;
       });
     } on DioException catch (e) {
+      if (e.response?.statusCode == 403) {
+        await LocalCacheService.hideHealthCache();
+        setState(() {
+          _medications = [];
+          _error =
+              'Cached medicines are hidden until consent or membership is restored.';
+          _isLoading = false;
+        });
+        return;
+      }
       setState(() {
-        _error = e.response?.data?['detail']?.toString() ??
-            'Failed to load medications. Please try again.';
+        if (_medications.isEmpty) {
+          _error = e.response?.data?['detail']?.toString() ??
+              'Failed to load medications. Please try again.';
+        }
         _isLoading = false;
       });
     } catch (e) {
       setState(() {
-        _error = 'Unexpected error: $e';
+        if (_medications.isEmpty) {
+          _error = 'Unexpected error: $e';
+        }
         _isLoading = false;
       });
     }

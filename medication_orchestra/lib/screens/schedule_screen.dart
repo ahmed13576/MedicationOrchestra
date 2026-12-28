@@ -80,7 +80,6 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final localTs       = await LocalCacheService.loadScheduleCachedAt(pid, today);
     if (localSchedule != null && mounted) {
       _applyScheduleData(localSchedule, cachedAt: localTs, fromLocal: true);
-      await FcmService.cancelDoseReminders();
     }
 
     // ── Step 2: Fetch fresh schedule from backend ──────────────────────────
@@ -107,6 +106,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
               : Map<String, dynamic>.from(schedules.first as Map));
 
       // ── Step 3: Persist fresh schedule to local cache ──────────────────
+      await LocalCacheService.showHealthCache();
       await LocalCacheService.saveSchedule(pid, today, schedule);
 
       // The reminders are scheduled from the *verified* dose times the backend
@@ -213,6 +213,61 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       _loadedFromLocal  = fromLocal;
       _isLoading        = false;
     });
+  }
+
+  Future<void> _logDose({
+    required String medId,
+    required String scheduledTime,
+    required String status,
+  }) async {
+    if (medId.isEmpty || widget.profileId == 'all') return;
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final clientEventId = 'd${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      final token = await _getAuthToken();
+      await _dio.post(
+        '${ApiConfig.baseUrl}/api/v1/dose-events',
+        data: {
+          'profile_id': widget.profileId,
+          'med_id': medId,
+          'scheduled_date': today,
+          'scheduled_time': scheduledTime,
+          'status': status,
+          'client_event_id': clientEventId,
+        },
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Dose logged as $status.')),
+      );
+    } on DioException catch (e) {
+      if (e.response == null) {
+        await LocalCacheService.queueDoseLog(
+          profileId: widget.profileId,
+          medId: medId,
+          scheduledDate: today,
+          scheduledTime: scheduledTime,
+          status: status,
+          clientEventId: clientEventId,
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Dose log is pending. It will be sent when the phone reconnects.'),
+          ),
+        );
+        return;
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            e.response?.data?['detail']?.toString() ?? 'Could not log that dose.',
+          ),
+        ),
+      );
+    }
   }
 
   /// Formats a [DateTime] as "5 Jul, 2:34 PM" for the cache banner.
@@ -652,6 +707,33 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                       ),
                     ],
                   ),
+                  if (widget.profileId != 'all')
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Wrap(
+                        spacing: 8,
+                        children: [
+                          TextButton(
+                            key: Key('dose_taken_${med['med_id']}_$time'),
+                            onPressed: () => _logDose(
+                              medId: med['med_id']?.toString() ?? '',
+                              scheduledTime: time,
+                              status: 'taken',
+                            ),
+                            child: const Text('Taken'),
+                          ),
+                          TextButton(
+                            key: Key('dose_skipped_${med['med_id']}_$time'),
+                            onPressed: () => _logDose(
+                              medId: med['med_id']?.toString() ?? '',
+                              scheduledTime: time,
+                              status: 'skipped',
+                            ),
+                            child: const Text('Skipped'),
+                          ),
+                        ],
+                      ),
+                    ),
                   // Interaction warning chip
                   if (warning != null && warning.isNotEmpty)
                     Padding(
