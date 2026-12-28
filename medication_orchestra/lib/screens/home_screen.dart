@@ -37,6 +37,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   bool _checkingRole = true;
   bool _isCaregiver = false;
+  bool _hasLinkedPatients = false;
 
   @override
   void initState() {
@@ -164,30 +165,30 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _resolveHouseholdRole() async {
     try {
       final token = await _getAuthToken();
-      final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
       final response = await _dio.get(
-        '${ApiConfig.baseUrl}/api/v1/households/current',
+        '${ApiConfig.baseUrl}/api/v1/households',
         options: Options(
           headers: {'Authorization': 'Bearer $token'},
           receiveTimeout: const Duration(seconds: 10),
         ),
       );
-      final members = (response.data['members'] as List<dynamic>? ?? [])
+      final households = (response.data['households'] as List<dynamic>? ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
-      Map<String, dynamic>? mine;
-      for (final row in members) {
-        if (row['uid']?.toString() == uid) {
-          mine = row;
-          break;
-        }
-      }
-      final caregiver = mine != null &&
-          mine['role']?.toString() == 'caregiver' &&
-          mine['status']?.toString() == 'approved';
+      final approvedCaregiver = households.any((row) =>
+          row['role']?.toString() == 'caregiver' &&
+          row['status']?.toString() == 'approved');
+      final approvedPatient = households.any((row) =>
+          row['role']?.toString() == 'patient' &&
+          row['status']?.toString() == 'approved');
       if (mounted) {
         setState(() {
-          _isCaregiver = caregiver;
+          // Caregiver-only accounts open the linked-patient view. Dual
+          // membership stays on the signed-in patient's own records, with a
+          // separate path to linked patients. Never treat the caregiver's own
+          // household as a linked patient.
+          _isCaregiver = approvedCaregiver && !approvedPatient;
+          _hasLinkedPatients = approvedCaregiver && approvedPatient;
           _checkingRole = false;
         });
       }
@@ -197,6 +198,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         setState(() {
           _isCaregiver = false;
+          _hasLinkedPatients = false;
           _checkingRole = false;
         });
       }
@@ -444,6 +446,22 @@ class _HomeScreenState extends State<HomeScreen> {
                   await _createProfile();
                 },
               ),
+              if (_hasLinkedPatients)
+                ListTile(
+                  key: const Key('linked_patients_tile'),
+                  leading: const Icon(Icons.people_outline,
+                      color: OrchestraTheme.forestButton),
+                  title: const Text('Linked patients'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const CaregiverHomeScreen(),
+                      ),
+                    );
+                  },
+                ),
               ListTile(
                 key: const Key('sos_inbox_tile'),
                 leading: const Icon(Icons.inbox_outlined, color: OrchestraTheme.forestButton),

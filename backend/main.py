@@ -1449,6 +1449,36 @@ def _remember_household(uid: str, household_id: str) -> None:
     _user_ref(uid).set({"household_ids": ids}, merge=True)
 
 
+def _caregiver_opened_at(sos_id: str, household_id: str, patient_id: str) -> str | None:
+    """Earliest approved-caregiver open time for this SOS, or None.
+
+    The sender's inbox must not treat the sender's own receipt as caregiver
+    review. Only receipts that belong to an approved caregiver in the SOS
+    household count.
+    """
+    if not household_id:
+        return None
+    opened: list[str] = []
+    receipts = (
+        db.collection("sos_events").document(sos_id).collection("receipts").stream()
+    )
+    for doc in receipts:
+        uid = doc.id
+        if not uid or uid == patient_id:
+            continue
+        if _member_status(household_id, uid) != "approved":
+            continue
+        if _member_role(household_id, uid) != "caregiver":
+            continue
+        stamp = (doc.to_dict() or {}).get("opened_at")
+        if stamp:
+            opened.append(str(stamp))
+    if not opened:
+        return None
+    opened.sort()
+    return opened[0]
+
+
 def _sos_inbox_candidates(uid: str) -> dict:
     found = {}
     for doc in db.collection("sos_events").where("created_by", "==", uid).stream():
@@ -1478,12 +1508,16 @@ async def list_sos_inbox(user_id: str = Depends(verify_firebase_token)):
             db.collection("sos_events").document(sos_id)
             .collection("receipts").document(user_id).get()
         )
+        household_id = str(data.get("household_id") or "")
+        patient_id = str(data.get("patient_id") or "")
         rows.append({
             "sos_id": sos_id,
             "patient_id": data.get("patient_id"),
             "created_at": data.get("created_at"),
             "location": data.get("location"),
             "opened_at": (receipt.to_dict() or {}).get("opened_at") if receipt.exists else None,
+            "has_receipt": receipt.exists,
+            "caregiver_opened_at": _caregiver_opened_at(sos_id, household_id, patient_id),
         })
     return {"events": rows, "count": len(rows)}
 
@@ -1678,6 +1712,29 @@ async def list_invites(user_id: str = Depends(verify_firebase_token)):
             "accepted_by": data.get("accepted_by") or "",
         })
     return {"invites": rows, "count": len(rows)}
+
+
+@app.get("/api/v1/households")
+async def list_households(user_id: str = Depends(verify_firebase_token)):
+    """Memberships for the signed-in account.
+
+    Dual membership stays an open decision, so this lists every household the
+    caller belongs to instead of guessing a single current household. Caregiver
+    routing uses the approved caregiver rows. Pending and revoked rows stay
+    visible so the client can fail closed rather than invent a link.
+    """
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    rows = []
+    for household_id in _user_household_ids(user_id):
+        status = _member_status(household_id, user_id)
+        if not status:
+            continue
+        rows.append({
+            "household_id": household_id,
+            "role": _member_role(household_id, user_id),
+            "status": status,
+        })
+    return {"households": rows, "count": len(rows)}
 
 
 @app.get("/api/v1/households/current")

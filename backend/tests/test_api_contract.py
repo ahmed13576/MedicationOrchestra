@@ -1599,3 +1599,89 @@ def test_current_household_matches_the_household_sos_uses(
     )
     assert current.json()["household_id"] == stored.get("household_id")
     assert current.json()["household_id"] == created.json()["household_id"]
+
+
+def test_household_list_includes_caregiver_membership_when_current_is_own_household(
+    api, caregiver_api
+):
+    invite = _approve_caregiver(api, caregiver_api)
+    created = caregiver_api.post("/api/v1/invites", json={"role": "caregiver"})
+    assert created.status_code == 200, created.text
+    current = caregiver_api.get("/api/v1/households/current")
+    assert current.status_code == 200, current.text
+    assert current.json()["household_id"] == created.json()["household_id"]
+    listed = caregiver_api.get("/api/v1/households")
+    assert listed.status_code == 200, listed.text
+    rows = {
+        row["household_id"]: row
+        for row in listed.json()["households"]
+    }
+    caregiver_row = rows[invite["household_id"]]
+    own_row = rows[created.json()["household_id"]]
+    assert caregiver_row["role"] == "caregiver"
+    assert caregiver_row["status"] == "approved"
+    assert own_row["role"] == "patient"
+    assert own_row["status"] == "approved"
+
+
+def test_household_list_requires_caregiver_sharing_consent(api):
+    _clear_consent(api)
+    response = api.get("/api/v1/households")
+    _assert_consent_required(response, scope="caregiver_sharing")
+
+
+def test_sender_inbox_reports_caregiver_review_without_a_sender_receipt(
+    api, caregiver_api
+):
+    _approve_caregiver(api, caregiver_api)
+    sos_id = api.post("/api/v1/sos/alert", json={"patient_name": "Dad"}).json()["sos_id"]
+    before = api.get("/api/v1/sos/inbox").json()
+    sender_row = next(row for row in before["events"] if row["sos_id"] == sos_id)
+    assert sender_row["has_receipt"] is False
+    assert sender_row["opened_at"] is None
+    assert sender_row["caregiver_opened_at"] is None
+    opened = caregiver_api.post(f"/api/v1/sos/{sos_id}/open")
+    assert opened.status_code == 200, opened.text
+    after = api.get("/api/v1/sos/inbox").json()
+    reviewed = next(row for row in after["events"] if row["sos_id"] == sos_id)
+    assert reviewed["has_receipt"] is False
+    assert reviewed["opened_at"] is None
+    assert reviewed["caregiver_opened_at"]
+    sender_open = api.post(f"/api/v1/sos/{sos_id}/open")
+    assert sender_open.status_code == 200, sender_open.text
+    caregiver_receipt = (
+        api.store.collection("sos_events").document(sos_id)
+        .collection("receipts").document(caregiver_api.user_id).get().to_dict()
+        or {}
+    )
+    sender_receipt = (
+        api.store.collection("sos_events").document(sos_id)
+        .collection("receipts").document(api.user_id).get()
+    )
+    assert caregiver_receipt.get("opened_at")
+    assert not sender_receipt.exists
+
+
+def test_dose_event_replay_of_the_same_client_event_id_does_not_append(
+    api,
+):
+    profile_id = api.post("/api/v1/profiles", json={"name": "Dad"}).json()["profile_id"]
+    body = {
+        "profile_id": profile_id,
+        "med_id": "m1",
+        "scheduled_date": "2026-12-28",
+        "scheduled_time": "08:00",
+        "status": "taken",
+        "client_event_id": "slot-retry-1",
+    }
+    first = api.post("/api/v1/dose-events", json=body)
+    second = api.post("/api/v1/dose-events", json=body)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    log = api.get(f"/api/v1/profiles/{profile_id}/adherence")
+    assert log.status_code == 200, log.text
+    events = [
+        event for event in log.json()["events"]
+        if event.get("client_event_id") == "slot-retry-1"
+    ]
+    assert len(events) == 1

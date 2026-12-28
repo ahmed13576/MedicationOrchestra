@@ -255,6 +255,40 @@ class LocalCacheService {
     await prefs.setString(_pendingKey, jsonEncode(writes));
   }
 
+  static String _doseClientEventKey({
+    required String profileId,
+    required String medId,
+    required String scheduledDate,
+    required String scheduledTime,
+    required String status,
+  }) =>
+      'dose_client_event_${profileId}_${medId}_${scheduledDate}_${scheduledTime}_$status';
+
+  /// Stable client_event_id for one dose log. A retry of the same medicine,
+  /// date, time, and status reuses the stored id so the backend replay stays
+  /// idempotent.
+  static Future<String> clientEventIdForDose({
+    required String profileId,
+    required String medId,
+    required String scheduledDate,
+    required String scheduledTime,
+    required String status,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = _doseClientEventKey(
+      profileId: profileId,
+      medId: medId,
+      scheduledDate: scheduledDate,
+      scheduledTime: scheduledTime,
+      status: status,
+    );
+    final existing = prefs.getString(key);
+    if (existing != null && existing.isNotEmpty) return existing;
+    final created = 'd${DateTime.now().microsecondsSinceEpoch}';
+    await prefs.setString(key, created);
+    return created;
+  }
+
   static Future<void> queueDoseLog({
     required String profileId,
     required String medId,

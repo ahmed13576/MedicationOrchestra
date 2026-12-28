@@ -31,6 +31,7 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
   List<Map<String, dynamic>> _medications = [];
   List<Map<String, dynamic>> _warnings = [];
   Map<String, dynamic>? _adherence;
+  int _recordsEpoch = 0;
 
   @override
   void initState() {
@@ -46,25 +47,68 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
     return 'dev-token';
   }
 
+  void _clearPatientRecords() {
+    _medications = [];
+    _warnings = [];
+    _adherence = null;
+  }
+
+  Future<String> _caregiverHouseholdId(String? token) async {
+    final listed = await _dio.get(
+      '${ApiConfig.baseUrl}/api/v1/households',
+      options: Options(headers: {'Authorization': 'Bearer $token'}),
+    );
+    final households = (listed.data['households'] as List<dynamic>? ?? [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .where((row) =>
+            row['role']?.toString() == 'caregiver' &&
+            row['status']?.toString() == 'approved')
+        .toList();
+    if (households.isEmpty) {
+      throw DioException(
+        requestOptions: RequestOptions(path: '/households'),
+        response: Response(
+          requestOptions: RequestOptions(path: '/households'),
+          statusCode: 403,
+          data: {'detail': 'No approved caregiver household is linked.'},
+        ),
+      );
+    }
+    if (households.length > 1) {
+      throw DioException(
+        requestOptions: RequestOptions(path: '/households'),
+        response: Response(
+          requestOptions: RequestOptions(path: '/households'),
+          statusCode: 409,
+          data: {
+            'detail':
+                'More than one caregiver household is linked. Records stay hidden until one household is chosen.',
+          },
+        ),
+      );
+    }
+    return households.first['household_id']?.toString() ?? '';
+  }
+
   Future<void> _loadPatients() async {
     setState(() {
       _isLoading = true;
       _error = null;
+      _patientId = '';
+      _patientName = 'Patient';
+      _patients = [];
+      _clearPatientRecords();
     });
     try {
       final token = await _getAuthToken();
-      final household = await _dio.get(
-        '${ApiConfig.baseUrl}/api/v1/households/current',
-        options: Options(headers: {'Authorization': 'Bearer $token'}),
-      );
-      final householdId = household.data['household_id']?.toString() ?? '';
+      final householdId = await _caregiverHouseholdId(token);
       if (householdId.isEmpty) {
         throw DioException(
-          requestOptions: RequestOptions(path: '/households/current'),
+          requestOptions: RequestOptions(path: '/households'),
           response: Response(
-            requestOptions: RequestOptions(path: '/households/current'),
+            requestOptions: RequestOptions(path: '/households'),
             statusCode: 403,
-            data: {'detail': 'No approved household is linked.'},
+            data: {'detail': 'No approved caregiver household is linked.'},
           ),
         );
       }
@@ -74,6 +118,7 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
       );
       final patients = (patientsResp.data['patients'] as List<dynamic>? ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
+          .where((row) => (row['patient_id']?.toString() ?? '').isNotEmpty)
           .toList();
       if (!mounted) return;
       setState(() {
@@ -84,6 +129,9 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
           _patientName = (patients.first['display_name']?.toString().isNotEmpty == true)
               ? patients.first['display_name'].toString()
               : 'Patient';
+        } else {
+          _patientId = '';
+          _patientName = 'Patient';
         }
         _isLoading = false;
       });
@@ -94,9 +142,8 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
       if (!mounted) return;
       setState(() {
         _patients = [];
-        _medications = [];
-        _warnings = [];
-        _adherence = null;
+        _patientId = '';
+        _clearPatientRecords();
         _error = e.response?.statusCode == 403
             ? 'Linked patient records stay hidden until consent and membership are approved.'
             : (e.response?.data?['detail']?.toString() ??
@@ -106,6 +153,8 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
     } catch (_) {
       if (!mounted) return;
       setState(() {
+        _patientId = '';
+        _clearPatientRecords();
         _error = 'Could not load linked patients.';
         _isLoading = false;
       });
@@ -114,21 +163,31 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
 
   Future<void> _loadPatientRecords() async {
     if (_householdId.isEmpty || _patientId.isEmpty) return;
+    final epoch = ++_recordsEpoch;
+    final householdId = _householdId;
+    final patientId = _patientId;
+    setState(_clearPatientRecords);
     try {
       final token = await _getAuthToken();
       final headers = Options(headers: {'Authorization': 'Bearer $token'});
       final meds = await _dio.get(
-        '${ApiConfig.baseUrl}/api/v1/households/$_householdId/patients/$_patientId/medications',
+        '${ApiConfig.baseUrl}/api/v1/households/$householdId/patients/$patientId/medications',
         options: headers,
       );
       final warnings = await _dio.get(
-        '${ApiConfig.baseUrl}/api/v1/households/$_householdId/patients/$_patientId/warnings',
+        '${ApiConfig.baseUrl}/api/v1/households/$householdId/patients/$patientId/warnings',
         options: headers,
       );
       final adherence = await _dio.get(
-        '${ApiConfig.baseUrl}/api/v1/households/$_householdId/patients/$_patientId/adherence',
+        '${ApiConfig.baseUrl}/api/v1/households/$householdId/patients/$patientId/adherence',
         options: headers,
       );
+      if (!mounted ||
+          epoch != _recordsEpoch ||
+          patientId != _patientId ||
+          householdId != _householdId) {
+        return;
+      }
       final grouped = meds.data['medications'] as Map<String, dynamic>? ?? {};
       final flat = <Map<String, dynamic>>[];
       for (final value in grouped.values) {
@@ -136,7 +195,6 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
           flat.add(Map<String, dynamic>.from(item as Map));
         }
       }
-      if (!mounted) return;
       setState(() {
         _medications = flat;
         _warnings = (warnings.data['interactions'] as List<dynamic>? ?? [])
@@ -155,11 +213,9 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
         _error = null;
       });
     } on DioException catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _recordsEpoch || patientId != _patientId) return;
       setState(() {
-        _medications = [];
-        _warnings = [];
-        _adherence = null;
+        _clearPatientRecords();
         _error = e.response?.statusCode == 403
             ? 'Linked patient records stay hidden until consent and membership are approved.'
             : (e.response?.data?['detail']?.toString() ??
@@ -186,9 +242,12 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
                 title: Text(name),
                 onTap: () {
                   Navigator.pop(ctx);
+                  if (id.isEmpty || id == _patientId) return;
                   setState(() {
                     _patientId = id;
                     _patientName = name;
+                    _clearPatientRecords();
+                    _error = null;
                   });
                   _loadPatientRecords();
                 },
@@ -312,8 +371,9 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
       );
     }
 
+    final hasLinkedPatient = _patientId.isNotEmpty;
     return DoseHomeView(
-      profileName: _patientName,
+      profileName: hasLinkedPatient ? _patientName : 'No linked patient',
       onSelectProfile: _pickPatient,
       onOpenFamily: () => Navigator.push(
         context,
@@ -324,13 +384,21 @@ class _CaregiverHomeScreenState extends State<CaregiverHomeScreen> {
               padding: const EdgeInsets.all(24),
               child: Text(_error!, textAlign: TextAlign.center),
             )
-          : ScheduleScreen(
-              key: ValueKey('caregiver-$_patientId'),
-              profileId: 'caregiver-$_patientId',
-              embedded: true,
-              caregiverHouseholdId: _householdId,
-              caregiverPatientId: _patientId,
-            ),
+          : hasLinkedPatient
+              ? ScheduleScreen(
+                  key: ValueKey('caregiver-$_patientId'),
+                  profileId: 'caregiver-$_patientId',
+                  embedded: true,
+                  caregiverHouseholdId: _householdId,
+                  caregiverPatientId: _patientId,
+                )
+              : const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text(
+                    'No linked patient is available. This view does not show the caregiver\'s own schedule.',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
       showScan: false,
       onScan: () {},
       onLedger: _showLedger,

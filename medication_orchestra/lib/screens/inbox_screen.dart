@@ -157,7 +157,16 @@ class _InboxScreenState extends State<InboxScreen> {
       itemBuilder: (context, index) {
         final event = _events[index];
         final sosId = event['sos_id']?.toString() ?? '';
+        final hasReceipt = event['has_receipt'] == true;
         final opened = event['opened_at'] != null;
+        final caregiverOpened = event['caregiver_opened_at'] != null;
+        final subtitle = hasReceipt
+            ? (opened
+                ? 'Opened ${event['opened_at']}'
+                : 'Unopened. Open this row to record that it was seen.')
+            : (caregiverOpened
+                ? 'A caregiver opened this at ${event['caregiver_opened_at']}.'
+                : 'Waiting for a caregiver to open this.');
         return Material(
           color: Colors.white,
           shape: RoundedRectangleBorder(
@@ -170,17 +179,19 @@ class _InboxScreenState extends State<InboxScreen> {
               'SOS ${sosId.isEmpty ? '' : sosId}',
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
-            subtitle: Text(
-              opened
-                  ? 'Opened ${event['opened_at']}'
-                  : 'Unopened. Open this row to record that it was seen.',
-            ),
-            trailing: opened
-                ? const Icon(Icons.mark_email_read_outlined)
-                : TextButton(
-                    key: Key('sos_open_$sosId'),
-                    onPressed: sosId.isEmpty ? null : () => _openRow(sosId),
-                    child: const Text('Open'),
+            subtitle: Text(subtitle),
+            trailing: hasReceipt
+                ? (opened
+                    ? const Icon(Icons.mark_email_read_outlined)
+                    : TextButton(
+                        key: Key('sos_open_$sosId'),
+                        onPressed: sosId.isEmpty ? null : () => _openRow(sosId),
+                        child: const Text('Open'),
+                      ))
+                : Icon(
+                    caregiverOpened
+                        ? Icons.mark_email_read_outlined
+                        : Icons.mark_email_unread_outlined,
                   ),
           ),
         );

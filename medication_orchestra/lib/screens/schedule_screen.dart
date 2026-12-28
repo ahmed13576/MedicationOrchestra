@@ -37,9 +37,7 @@ class ScheduleScreen extends StatefulWidget {
     this.caregiverPatientId,
   });
 
-  bool get isCaregiverRead =>
-      (caregiverHouseholdId ?? '').isNotEmpty &&
-      (caregiverPatientId ?? '').isNotEmpty;
+  bool get isCaregiverRead => (caregiverHouseholdId ?? '').isNotEmpty;
 
   @override
   State<ScheduleScreen> createState() => _ScheduleScreenState();
@@ -106,6 +104,18 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
     final pid   = widget.profileId;
     final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+    if (widget.isCaregiverRead && (widget.caregiverPatientId ?? '').isEmpty) {
+      if (mounted) {
+        setState(() {
+          _doseTimes = [];
+          _scheduleStatus = '';
+          _error = 'No linked patient is selected. A caregiver schedule stays hidden until a linked patient is chosen.';
+          _isLoading = false;
+        });
+      }
+      return;
+    }
 
     // ── Step 1: Show local cache immediately (zero latency, works offline) ────
     final localSchedule = await LocalCacheService.loadSchedule(pid, today);
@@ -315,7 +325,13 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       return;
     }
     final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
-    final clientEventId = 'd${DateTime.now().microsecondsSinceEpoch}';
+    final clientEventId = await LocalCacheService.clientEventIdForDose(
+      profileId: widget.profileId,
+      medId: medId,
+      scheduledDate: today,
+      scheduledTime: scheduledTime,
+      status: status,
+    );
     try {
       final token = await _getAuthToken();
       await _dio.post(
@@ -370,8 +386,11 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     required String status,
   }) async {
     for (final med in meds) {
+      final medId = med['med_id']?.toString() ?? '';
+      if (medId.isEmpty) continue;
+      if (_loggedStatus['$medId|$scheduledTime'] == status) continue;
       await _logDose(
-        medId: med['med_id']?.toString() ?? '',
+        medId: medId,
         scheduledTime: scheduledTime,
         status: status,
       );
@@ -736,7 +755,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final canLog = !widget.isCaregiverRead &&
         widget.profileId != 'all' &&
         widget.profileId != 'default' &&
-        status == 'pending';
+        (status == 'pending' || status == 'upcoming');
 
     Color chipBg;
     Color chipFg;

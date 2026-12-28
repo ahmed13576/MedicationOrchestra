@@ -340,4 +340,155 @@ void main() {
     expect(schedule.contains('scheduleStatusFromBackend'), isTrue);
     expect(schedule.contains("_scheduleStatus = 'verified'"), isFalse);
   });
+
+  test('switching linked patients clears the previous records and ignores stale loads', () {
+    final caregiver =
+        File('lib/screens/caregiver_home_screen.dart').readAsStringSync();
+    expect(caregiver.contains('_clearPatientRecords'), isTrue);
+    expect(caregiver.contains('_recordsEpoch'), isTrue);
+    expect(caregiver.contains('/api/v1/households'), isTrue);
+    expect(caregiver.contains('/households/current'), isFalse);
+  });
+
+  test('an empty linked-patient list does not generate the caregiver schedule', () {
+    final caregiver =
+        File('lib/screens/caregiver_home_screen.dart').readAsStringSync();
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(
+      caregiver.contains('does not show the caregiver'),
+      isTrue,
+    );
+    expect(caregiver.contains('hasLinkedPatient'), isTrue);
+    expect(
+      schedule.contains("(caregiverHouseholdId ?? '').isNotEmpty"),
+      isTrue,
+    );
+    expect(
+      schedule.contains(
+        'No linked patient is selected. A caregiver schedule stays hidden until a linked patient is chosen.',
+      ),
+      isTrue,
+    );
+  });
+
+  test('home routing reads every household membership, not only current', () {
+    final home = File('lib/screens/home_screen.dart').readAsStringSync();
+    expect(home.contains('/api/v1/households'), isTrue);
+    expect(home.contains('_hasLinkedPatients'), isTrue);
+    expect(home.contains('linked_patients_tile'), isTrue);
+  });
+
+  test('upcoming unlogged doses can still be logged', () {
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(
+      schedule.contains("status == 'pending' || status == 'upcoming'"),
+      isTrue,
+    );
+  });
+
+  test('slot retries reuse a stable dose client_event_id', () async {
+    SharedPreferences.setMockInitialValues({});
+    final first = await LocalCacheService.clientEventIdForDose(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+    );
+    final second = await LocalCacheService.clientEventIdForDose(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'taken',
+    );
+    expect(second, first);
+    final skipped = await LocalCacheService.clientEventIdForDose(
+      profileId: 'p1',
+      medId: 'm1',
+      scheduledDate: '2026-12-28',
+      scheduledTime: '08:00',
+      status: 'skipped',
+    );
+    expect(skipped, isNot(first));
+    final schedule = File('lib/screens/schedule_screen.dart').readAsStringSync();
+    expect(schedule.contains('clientEventIdForDose'), isTrue);
+    expect(
+      schedule.contains("_loggedStatus['\$medId|\$scheduledTime'] == status"),
+      isTrue,
+    );
+  });
+
+  test('sender inbox uses caregiver review rather than the sender receipt', () {
+    final inbox = File('lib/screens/inbox_screen.dart').readAsStringSync();
+    expect(inbox.contains('caregiver_opened_at'), isTrue);
+    expect(inbox.contains('has_receipt'), isTrue);
+    expect(inbox.contains('Waiting for a caregiver to open this.'), isTrue);
+  });
+
+  testWidgets('SOS bar stays above the bottom safe area', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(390, 844),
+            padding: EdgeInsets.only(bottom: 34),
+          ),
+          child: DoseHomeView(
+            profileName: 'Default',
+            onSelectProfile: () {},
+            onOpenFamily: () {},
+            scheduleBody: const SizedBox.shrink(),
+            onScan: () {},
+            onLedger: () {},
+            onInteractions: () {},
+            onFamilyTool: () {},
+            onSos: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final sos = tester.getRect(find.byKey(const Key('sos_fab')));
+    expect(sos.bottom, lessThanOrEqualTo(844 - 34));
+  });
+
+  testWidgets('tool tiles do not overflow on a narrow phone', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(size: Size(320, 640)),
+          child: DoseHomeView(
+            profileName: 'Default',
+            onSelectProfile: () {},
+            onOpenFamily: () {},
+            scheduleBody: const SizedBox.shrink(),
+            onScan: () {},
+            onLedger: () {},
+            onInteractions: () {},
+            onFamilyTool: () {},
+            onSos: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Scan Meds'), findsOneWidget);
+    expect(find.text('Ledger'), findsOneWidget);
+    expect(find.text('Interactions'), findsOneWidget);
+    expect(find.text('Family'), findsOneWidget);
+  });
 }

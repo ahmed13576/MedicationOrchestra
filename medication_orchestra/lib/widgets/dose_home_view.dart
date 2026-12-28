@@ -49,7 +49,12 @@ class DoseHomeView extends StatelessWidget {
               ),
               Expanded(
                 child: ListView(
-                  padding: const EdgeInsets.fromLTRB(0, 0, 0, 160),
+                  padding: EdgeInsets.fromLTRB(
+                    0,
+                    0,
+                    0,
+                    160 + MediaQuery.paddingOf(context).bottom,
+                  ),
                   children: [
                     scheduleBody,
                     Padding(
@@ -66,13 +71,16 @@ class DoseHomeView extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(height: 16),
-                          GridView.count(
-                            crossAxisCount: 2,
+                          GridView(
                             shrinkWrap: true,
                             physics: const NeverScrollableScrollPhysics(),
-                            mainAxisSpacing: 16,
-                            crossAxisSpacing: 16,
-                            childAspectRatio: 1.15,
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 2,
+                              mainAxisSpacing: 16,
+                              crossAxisSpacing: 16,
+                              mainAxisExtent: 148,
+                            ),
                             children: [
                               if (showScan)
                                 _ToolTile(
@@ -132,7 +140,12 @@ class DoseHomeView extends StatelessWidget {
               child: IgnorePointer(
                 ignoring: false,
                 child: Container(
-                  padding: const EdgeInsets.fromLTRB(24, 24, 24, 28),
+                  padding: EdgeInsets.fromLTRB(
+                    24,
+                    24,
+                    24,
+                    28 + MediaQuery.paddingOf(context).bottom,
+                  ),
                   decoration: const BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
@@ -159,20 +172,23 @@ class DoseHomeView extends StatelessWidget {
                           borderRadius: BorderRadius.circular(24),
                         ),
                       ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.sos, size: 36),
-                          const SizedBox(width: 12),
-                          Text(
-                            sosLabel,
-                            style: const TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.4,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.sos, size: 36),
+                            const SizedBox(width: 12),
+                            Text(
+                              sosLabel,
+                              style: const TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.4,
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -316,6 +332,8 @@ class _ToolTile extends StatelessWidget {
               Text(
                 label,
                 textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
