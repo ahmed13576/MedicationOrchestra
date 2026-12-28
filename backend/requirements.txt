@@ -13,7 +13,7 @@ google-genai==2.24.0
 google-cloud-firestore==2.30.0
 firebase-admin==7.6.0
 python-multipart==0.0.32
-pillow==12.3.0
+pillow==13.0.0
 pydantic==2.13.5
 
 # NOTE: google-cloud-aiplatform was removed. The Vertex AI Vector Search path it
