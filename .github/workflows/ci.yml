@@ -192,11 +192,7 @@ jobs:
 
       - name: Dependency vulnerability audit
         working-directory: backend
-        # TEMPORARY: ignore only GHSA-rr9w-vmjp-9cg9 on pillow 13.0.0.
-        # PyPI has no patched Pillow yet (13.1.0 is scheduled for 2027-01-02).
-        # Remove this --ignore-vuln and pin the patched release once 13.1.0
-        # is published. --strict stays on, so every other finding still fails.
-        run: pip-audit -r requirements.txt --strict --desc --ignore-vuln GHSA-rr9w-vmjp-9cg9
+        run: pip-audit -r requirements.txt --strict --desc
 
       - name: Safety invariant audit (must exit 0)
         run: python scripts/safety_invariant_audit.py
