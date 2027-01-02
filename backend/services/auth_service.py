@@ -22,6 +22,12 @@ from firebase_admin import auth
 logger = logging.getLogger(__name__)
 
 _DEV_USER = "dev-user-123"
+#: Test-only second uid. Honoured only while DEV_AUTH_BYPASS is on, which
+#: Cloud Run refuses. Production token verification never reads this map.
+_DEV_TOKEN_UIDS = {
+    "caregiver-token": "dev-caregiver-456",
+    "other-token": "dev-other-789",
+}
 
 
 def _dev_bypass_enabled() -> bool:
@@ -57,7 +63,10 @@ async def verify_firebase_token(authorization: str = Header(default="")) -> str:
     """FastAPI dependency returning the authenticated Firebase UID."""
     if _dev_bypass_enabled():
         logger.warning("DEV_AUTH_BYPASS active — skipping token verification (local only)")
-        return _DEV_USER
+        token = ""
+        if authorization.startswith("Bearer "):
+            token = authorization[len("Bearer "):].strip()
+        return _DEV_TOKEN_UIDS.get(token, _DEV_USER)
 
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(

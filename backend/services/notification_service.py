@@ -52,6 +52,7 @@ def send_sos_alert(
     severity: str,
     explanation: str,
     interaction_id: str,
+    sos_id: str = "",
 ) -> dict:
     """Send an emergency alert to each reachable recipient.
 
@@ -78,6 +79,7 @@ def send_sos_alert(
             data={
                 "type": "sos_alert",
                 "interaction_id": interaction_id,
+                "sos_id": sos_id,
                 "patient_name": patient_name,
                 "severity": severity,
             },

@@ -56,6 +56,26 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Household linking, invites, and SOS inbox are served only through the
+    // backend. Clients never read or write these collections directly.
+    match /households/{householdId} {
+      allow read, write: if false;
+      match /{document=**} {
+        allow read, write: if false;
+      }
+    }
+
+    match /invites/{inviteId} {
+      allow read, write: if false;
+    }
+
+    match /sos_events/{sosId} {
+      allow read, write: if false;
+      match /{document=**} {
+        allow read, write: if false;
+      }
+    }
+
     // Anything not matched above is denied by default.
     match /{document=**} {
       allow read, write: if false;

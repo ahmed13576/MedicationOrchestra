@@ -15,6 +15,7 @@ import pytest
 from fakes import med
 
 from services.clinical_engine import (
+    apply_verification_status,
     build_schedule,
     check_household,
     check_patient,
@@ -900,3 +901,80 @@ def test_an_unrecognised_food_instruction_is_disclosed(registry):
     assert schedule["food_relation_unmet"] == []
     assert any("buttermilk" in n for n in schedule["food_relation_notes"])
     assert schedule["dose_times"][0]["medications"][0]["food_relation"] == ""
+
+
+# ── C-1: required doses must appear, or the schedule stays off verified ───────
+
+
+def test_od_0700_appears_in_dose_times_or_is_named_partial(registry):
+    item = med("m1", "Dolo 650", timing=["07:00"], frequency_raw="OD")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    schedule = build_schedule([item], [a.to_dict() for a in alerts], "p1", registry=registry)
+    times = [slot["time"] for slot in schedule["dose_times"]]
+    assert not (times == [] and schedule["schedule_status"] == "verified")
+    assert "07:00" in times
+    assert schedule["schedule_status"] == "verified"
+
+
+def test_bd_0700_and_1900_follow_the_same_rule(registry):
+    item = med("m1", "Brufen 400", timing=["07:00", "19:00"], frequency_raw="BD")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    schedule = build_schedule([item], [a.to_dict() for a in alerts], "p1", registry=registry)
+    times = [slot["time"] for slot in schedule["dose_times"]]
+    assert not (times == [] and schedule["schedule_status"] == "verified")
+    assert "07:00" in times
+    assert "19:00" in times
+    assert schedule["schedule_status"] == "verified"
+
+
+def test_verify_schedule_fails_when_a_required_dose_is_absent(registry):
+    item = med("m1", "Dolo 650", timing=["07:00"], frequency_raw="OD")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    alert_dicts = [a.to_dict() for a in alerts]
+    schedule = build_schedule([item], alert_dicts, "p1", registry=registry)
+    schedule["dose_times"] = []
+    result = verify_schedule(schedule, alert_dicts)
+    assert result["verified_against_rules"] is False
+    assert any(v.get("reason") == "required_dose_absent" for v in result["violations"])
+
+
+def test_missing_required_dose_stays_partial_not_unsafe_conflict(registry):
+    item = med("m1", "Dolo 650", timing=["07:00"], frequency_raw="OD")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    alert_dicts = [a.to_dict() for a in alerts]
+    schedule = build_schedule([item], alert_dicts, "p1", registry=registry)
+    schedule["dose_times"] = []
+    schedule["unscheduled"] = []
+    apply_verification_status(schedule, alert_dicts)
+    assert schedule["schedule_status"] == "partial"
+    assert schedule["schedule_status"] != "unsafe_conflict"
+
+
+def test_as_needed_absence_is_not_a_c1_missing_dose(registry):
+    item = med("m1", "Brufen", timing=["08:00"], schedule_kind="prn")
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    schedule = build_schedule([item], [a.to_dict() for a in alerts], "p1", registry=registry)
+    assert schedule["dose_times"] == []
+    assert [a["med_id"] for a in schedule["as_needed"]] == ["m1"]
+    assert schedule["verification"]["verified_against_rules"] is True
+
+
+def test_allergy_blocked_absence_is_not_a_c1_missing_dose(registry):
+    item = med("m1", "Brufen", timing=["07:00"])
+    allergies = [{"label": "ibuprofen", "recorded_by": "u1", "recorded_at": "2026-01-01"}]
+    alerts, _ = check_patient([item], "p1", registry=registry, allergies=allergies)
+    schedule = build_schedule([item], [a.to_dict() for a in alerts], "p1", registry=registry)
+    assert schedule["dose_times"] == []
+    assert schedule["blocked_medications"]
+    assert schedule["schedule_status"] != "verified"
+    assert schedule["verification"]["verified_against_rules"] is True
+
+
+def test_unconfirmed_absence_is_not_a_c1_missing_dose(registry):
+    item = med("m1", "Mystery pill", timing=["07:00"])
+    alerts, _ = check_patient([item], "p1", registry=registry)
+    schedule = build_schedule([item], [a.to_dict() for a in alerts], "p1", registry=registry)
+    assert schedule["dose_times"] == []
+    assert schedule["awaiting_confirmation"]
+    assert schedule["schedule_status"] != "verified"
+    assert schedule["verification"]["verified_against_rules"] is True

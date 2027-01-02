@@ -74,6 +74,11 @@ class DocRef:
         else:
             self._store.docs[self._path] = dict(data)
 
+    def create(self, data: dict) -> None:
+        if self._path in self._store.docs:
+            raise RuntimeError(f"document {self._path} already exists")
+        self._store.docs[self._path] = dict(data)
+
     def update(self, data: dict) -> None:
         if self._path not in self._store.docs:
             raise KeyError(f"document {self._path} does not exist")

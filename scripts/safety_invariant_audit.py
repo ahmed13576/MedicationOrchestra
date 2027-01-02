@@ -800,51 +800,38 @@ def inv_9_ack_and_sos(harness: Harness) -> None:
         f"unusable alert id: {alert_id!r}",
     )
 
-    # SOS must accept the id the API itself issued.
-    harness.add_family("Audit daughter", fcm_token="audit-device-token")
+    # SOS stores an inbox row. FCM is not proof of delivery.
+    harness.add_family("Audit daughter")
     receipt = harness.sos(alert_id)
     check(
-        "INV-9", receipt["sent_to"] == 1 and receipt["alert_id"] == alert_id,
-        f"SOS delivered to {receipt['sent_to']} contact(s) for alert {alert_id[:32]}...",
-        f"SOS did not deliver: {receipt}",
+        "INV-9", bool(receipt.get("sos_id")) and receipt.get("alert_id") == alert_id
+        and "delivered" not in str(receipt.get("message", "")).lower(),
+        f"SOS stored inbox row {str(receipt.get('sos_id'))[:32]} for alert {alert_id[:32]}...",
+        f"SOS did not store a non-delivery receipt: {receipt}",
     )
 
-    # A fabricated id must fail loudly, and must not scan other users' devices.
-    from fastapi import HTTPException
-
-    try:
-        harness.sos("fabricated-alert-id")
-        raised = None
-    except HTTPException as exc:
-        raised = exc
-    check(
-        "INV-9", raised is not None and raised.status_code == 404,
-        "SOS with an id the API never issued returns 404 instead of silently doing nothing",
-        f"a fabricated alert id was accepted: {raised}",
-    )
-
-    # Delivery receipts must not claim success for a contact with no device.
-    no_device = harness.add_family("Audit son")
-
-    # A repeat SOS inside the per-contact window must be reported, not re-sent.
-    # The endpoint's own rate limiter is reset first so this tests the window
-    # logic rather than the burst limiter.
+    # A missing interaction finding no longer drops the SOS row.
     harness.main.rate_limit.limiter.reset()
-    try:
-        harness.sos(alert_id)
-        blocked = None
-    except HTTPException as exc:
-        blocked = exc
+    stored = harness.sos("fabricated-alert-id")
     check(
-        "INV-9", blocked is not None and blocked.status_code in (409,) and (
-            "rate_limited" in blocked.detail or "no_device_linked" in blocked.detail
-        ),
-        f"a repeat SOS inside the delivery window is reported ({blocked.detail[:80]}...)",
-        f"repeat SOS was not reported: {blocked}",
+        "INV-9", bool(stored.get("sos_id"))
+        and "delivered" not in str(stored.get("message", "")).lower(),
+        "SOS without a current finding still stores an inbox row",
+        f"SOS without a finding failed: {stored}",
+    )
+
+    # No linked caregiver still stores the row and does not claim delivery.
+    harness.main.rate_limit.limiter.reset()
+    no_caregiver = harness.sos(alert_id)
+    check(
+        "INV-9", bool(no_caregiver.get("sos_id"))
+        and "delivered" not in str(no_caregiver.get("message", "")).lower(),
+        "SOS with no linked caregiver stores the row without claiming delivery",
+        f"SOS with no caregiver claimed delivery: {no_caregiver}",
     )
 
     receipt_obj = harness.send_sos(
-        recipients=[{"token": "", "name": "No device", "member_id": no_device}],
+        recipients=[{"token": "", "name": "No device", "member_id": "no-device"}],
         patient_name="Dad", drug_a="Dolo 650", drug_b="Combiflam",
         severity="major", explanation="Duplicate paracetamol", interaction_id=alert_id,
     )
@@ -897,6 +884,15 @@ def inv_10_tenancy(harness: Harness) -> None:
     harness.main.db = other_store
     harness.firestore_service.db = other_store
     try:
+        from services import consent_service
+
+        other_store.collection("users").document("tenant-b").set({
+            "consent": {
+                "consent_version": "audit-1",
+                "accepted": True,
+                "purposes": sorted(consent_service.SCOPES),
+            },
+        }, merge=True)
         other = asyncio.run(
             harness.main.list_profiles(user_id="tenant-b")
         )
@@ -938,7 +934,7 @@ def inv_10_tenancy(harness: Harness) -> None:
     harness.add_medication(profile, "Combiflam", dosage="1 tab", frequency_raw="BD",
                            timing=["08:00", "20:00"])
     harness.schedule(profile)
-    member = harness.add_family("Audit contact", fcm_token="audit-token-2")
+    member = harness.add_family("Audit contact")
     alert_id = harness.interactions(profile)["interactions"][0]["id"]
     harness.sos(alert_id)
     del member

@@ -116,6 +116,7 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
     // ── Step 2: Fetch fresh data from backend ─────────────────────────────────
     try {
       final token = await _getAuthToken();
+      final cacheEpoch = LocalCacheService.healthCacheEpoch;
       // profileId scopes the check to one patient. 'all' asks the backend to
       // check each patient separately (never mixing two people's medicines).
       final response = await _dio.get(
@@ -137,6 +138,7 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
           <Map<String, dynamic>>[];
 
       // ── Step 3: Persist fresh data to local cache (with the ledger) ───────
+      await LocalCacheService.showHealthCache(startedAtEpoch: cacheEpoch);
       await LocalCacheService.saveInteractions(
         pid,
         rawList as List<dynamic>? ?? [],
@@ -159,6 +161,17 @@ class _InteractionsScreenState extends State<InteractionsScreen> {
     } on DioException catch (e) {
       // Network failed — keep local cache visible if we already showed it.
       final detail = e.response?.data?['detail']?.toString() ?? '';
+      if (e.response?.statusCode == 403) {
+        await LocalCacheService.hideHealthCache();
+        if (mounted) {
+          setState(() {
+            _interactions = [];
+            _error = 'Cached warnings are hidden until consent or membership is restored.';
+            _isLoading = false;
+          });
+        }
+        return;
+      }
       if (mounted && localEnvelope == null) {
         // No local cache either — show error.
         setState(() {

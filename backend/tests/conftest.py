@@ -81,6 +81,53 @@ def api(store, monkeypatch):
     return client
 
 
+@pytest.fixture
+def caregiver_api(api):
+    """A second signed-in client against the same fake store.
+
+    DEV_AUTH_BYPASS maps Bearer caregiver-token to this uid. Cloud Run refuses
+    that bypass, so this path cannot ship.
+    """
+    from fastapi.testclient import TestClient
+
+    import main
+    from services import consent_service
+
+    client = TestClient(main.app)
+    client.headers.update({"Authorization": "Bearer caregiver-token"})
+    client.store = api.store
+    client.user_id = "dev-caregiver-456"
+    api.store.collection("users").document(client.user_id).set({
+        "consent": {
+            "consent_version": "test-1",
+            "accepted": True,
+            "purposes": sorted(consent_service.SCOPES),
+        },
+    }, merge=True)
+    return client
+
+
+@pytest.fixture
+def other_api(api):
+    """A third signed-in client against the same fake store."""
+    from fastapi.testclient import TestClient
+
+    from services import consent_service
+
+    client = TestClient(api.app)
+    client.headers.update({"Authorization": "Bearer other-token"})
+    client.store = api.store
+    client.user_id = "dev-other-789"
+    api.store.collection("users").document(client.user_id).set({
+        "consent": {
+            "consent_version": "test-1",
+            "accepted": True,
+            "purposes": sorted(consent_service.SCOPES),
+        },
+    }, merge=True)
+    return client
+
+
 @pytest.fixture(autouse=True)
 def _dev_auth(monkeypatch):
     """Use the explicit dev bypass so tests need no Firebase credentials."""

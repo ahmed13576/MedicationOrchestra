@@ -157,7 +157,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: 12),
                   const Text(
-                    'Share this token with family members so they can add you as an SOS contact.',
+                    'This device registers its own token. Caregivers join by invite, not by pasting a token.',
                     style: TextStyle(fontSize: 13, color: Colors.grey),
                   ),
                   const SizedBox(height: 12),

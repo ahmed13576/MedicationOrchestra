@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -267,14 +268,32 @@ class FamilyMemberPayload(BaseModel):
 
 
 class SosPayload(BaseModel):
-    alert_id: str = Field(min_length=1, max_length=200)
+    alert_id: str = Field(default="", max_length=200)
     patient_name: str = Field(default="", max_length=80)
+    household_id: str = Field(default="", max_length=80)
+    patient_id: str = Field(default="", max_length=80)
+    location: dict | None = None
+    client_event_id: str = Field(default="", max_length=80)
+
+
+class DoseEventPayload(BaseModel):
+    profile_id: str = Field(min_length=1, max_length=80)
+    med_id: str = Field(min_length=1, max_length=80)
+    scheduled_date: str = Field(min_length=10, max_length=10)
+    scheduled_time: str = Field(min_length=4, max_length=5)
+    status: str = Field(min_length=1, max_length=16)
+    client_event_id: str = Field(min_length=1, max_length=80)
+
+
+class RefillPayload(BaseModel):
+    remaining_count: int = Field(ge=0, le=10000)
 
 
 class SettingsPayload(BaseModel):
-    sos_rate_limit_hours: int = Field(default=2, ge=1, le=24)
-    language: str = Field(default="en", max_length=12)
-    preferred_contact: str = Field(default="whatsapp", max_length=16)
+    sos_rate_limit_hours: int | None = Field(default=None, ge=1, le=24)
+    language: str | None = Field(default=None, max_length=12)
+    preferred_contact: str | None = Field(default=None, max_length=16)
+    location_share: bool | None = None
 
 
 class ConsentPayload(BaseModel):
@@ -653,14 +672,13 @@ async def confirm_medications(
     user_id: str = Depends(verify_firebase_token),
 ):
     """Save reviewed medications after the user confirms them."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     _guard(user_id, "confirm")
 
     profile_ref = _profile_ref(user_id, payload.profile_id)
     # Firestore stream() only returns existing documents, so the profile document
     # must exist for its medications subcollection to be readable later.
     profile_ref.set({"profile_id": payload.profile_id, "updated_at": _now()}, merge=True)
-
-    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     col = _medications_ref(user_id, payload.profile_id)
     saved_ids: list[str] = []
     for med in payload.medications[:50]:
@@ -733,6 +751,7 @@ async def add_medication_manually(
 
 @app.get("/api/v1/profiles")
 async def list_profiles(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     profiles = await firestore_service.get_profiles(user_id)
     return {"profiles": profiles, "count": len(profiles)}
 
@@ -742,6 +761,7 @@ async def create_profile(
     payload: ProfilePayload,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     profile_id = str(uuid.uuid4())
     _profile_ref(user_id, profile_id).set({
         "profile_id": profile_id,
@@ -762,6 +782,7 @@ async def remove_profile(
     profile_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     await firestore_service.delete_profile(user_id, profile_id)
     audit_service.record(user_id, audit_service.EVENT_DELETION, profile_id=profile_id,
                          detail={"action": "profile_deleted"})
@@ -779,6 +800,7 @@ async def set_meal_times(
     Without this the scheduler reports a meal instruction as unmet; it never
     assumes a breakfast time.
     """
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if not _profile_ref(user_id, profile_id).get().exists:
         raise HTTPException(404, "Profile not found")
     meals = {
@@ -796,6 +818,7 @@ async def list_allergies(
     profile_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     entries = _profile_allergies(user_id, profile_id).get(profile_id, [])
     return {"allergies": entries, "count": len(entries)}
 
@@ -811,6 +834,7 @@ async def record_allergy(
     Stored with who recorded it and when, because it is the household's own
     record. The engine phrases every alert as "you recorded", never as fact.
     """
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if not _profile_ref(user_id, profile_id).get().exists:
         raise HTTPException(404, "Profile not found")
     allergy_id = str(uuid.uuid4())
@@ -834,6 +858,7 @@ async def remove_allergy(
     allergy_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     _allergies_ref(user_id, profile_id).document(allergy_id).delete()
     audit_service.record(user_id, audit_service.EVENT_DELETION, profile_id=profile_id,
                          detail={"action": "allergy_removed"})
@@ -845,6 +870,7 @@ async def list_medications(
     profile_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     meds = await firestore_service.get_medications_for_profile(user_id, profile_id)
     for item in meds:
         resolution = REGISTRY.resolve_medication(item.get("brand_name"), item.get("generic_name"))
@@ -865,6 +891,7 @@ async def edit_medication(
     payload: MedicationEditPayload,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     allowed = {"brand_name", "generic_name", "dosage", "frequency_raw",
                "frequency_english", "timing", "instruction", "notes", "status"}
     updates = _clean_fields(payload.model_dump(exclude_none=True), allowed)
@@ -890,6 +917,7 @@ async def confirm_medication_identity(
     stored against the record with who and when, and never treated as evidence
     about the drug itself.
     """
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     _guard(user_id, "confirm")
     await firestore_service.update_medication(user_id, profile_id, med_id, {
         "identity_confirmed": True,
@@ -909,7 +937,7 @@ async def remove_medication(
     med_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
-
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     await firestore_service.delete_medication(user_id, profile_id, med_id)
     firestore_service.touch_household_updated_at(user_id)
     audit_service.record(user_id, audit_service.EVENT_MEDICATION_DELETED,
@@ -974,6 +1002,7 @@ async def acknowledge_interaction(
 ):
     """Acknowledge (dismiss) an alert. The acknowledgement now persists and is
     merged back into every subsequent check response."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if len(alert_id) > 200 or "/" in alert_id:
         raise HTTPException(400, "Invalid alert id")
     _user_ref(user_id).collection("acknowledged_interactions").document(alert_id).set({
@@ -990,6 +1019,7 @@ async def unacknowledge_interaction(
     alert_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
     if len(alert_id) > 200 or "/" in alert_id:
         raise HTTPException(400, "Invalid alert id")
     _user_ref(user_id).collection("acknowledged_interactions").document(alert_id).delete()
@@ -1091,6 +1121,7 @@ def _today() -> str:
 
 @app.get("/api/v1/family")
 async def list_family_members(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
     members = await firestore_service.get_family_members(user_id)
     for member in members:
         token = member.get("fcm_token") or ""
@@ -1105,10 +1136,16 @@ async def add_family_member(
     user_id: str = Depends(verify_firebase_token),
 ):
     _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    if payload.fcm_token.strip():
+        raise HTTPException(
+            422,
+            "Family linking uses an invite. Register each device through "
+            "POST /api/v1/devices/register. Do not paste an FCM token.",
+        )
     member_id = await firestore_service.add_family_member(
         user_id,
         sanitize_text_input(payload.name, max_length=80),
-        payload.fcm_token.strip(),
+        "",
         phone=sanitize_text_input(payload.phone, max_length=20),
         relationship=sanitize_text_input(payload.relationship, max_length=40),
     )
@@ -1131,6 +1168,7 @@ async def remove_family_member(
     member_id: str,
     user_id: str = Depends(verify_firebase_token),
 ):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
     await firestore_service.delete_family_member(user_id, member_id)
     audit_service.record(user_id, audit_service.EVENT_FAMILY_CHANGED,
                          subject_id=member_id, detail={"action": "removed"})
@@ -1142,107 +1180,1009 @@ async def trigger_sos_alert(
     payload: SosPayload,
     user_id: str = Depends(verify_firebase_token),
 ):
-    """Send an emergency alert for a real, persisted finding.
+    """Store an SOS inbox row, then ping approved linked caregivers.
 
-    Changes from the previous implementation:
-      * the alert id is validated against a document that actually exists;
-      * no cross-user collection-group query is performed;
-      * recipients are rate-limited on the *sender's* own record, so no other
-        user's document is ever written;
-      * the response is a delivery receipt, not a count.
+    The inbox row is the record. An FCM send is not proof of delivery, and a
+    missing caregiver does not drop the row.
     """
     _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
+    if payload.patient_id and payload.patient_id != user_id:
+        raise HTTPException(
+            403, "A caregiver cannot trigger SOS for the patient until write tiers are decided."
+        )
     _guard(user_id, "sos")
     _guard(user_id, "sos_outbound")
 
-    alert_doc = _user_ref(user_id).collection("alerts").document(payload.alert_id).get()
-    if not alert_doc.exists:
-        raise HTTPException(
-            404,
-            "That alert is no longer on file. Open the Interactions screen and try again - "
-            "SOS only works for findings currently shown in the app.",
+    alert = {}
+    if payload.alert_id:
+        alert_doc = _user_ref(user_id).collection("alerts").document(payload.alert_id).get()
+        if alert_doc.exists:
+            alert = (alert_doc.to_dict() or {}).get("alert", {})
+
+    settings = (_user_ref(user_id).get().to_dict() or {})
+    if payload.client_event_id:
+        existing = list(
+            db.collection("sos_events")
+            .where("created_by", "==", user_id)
+            .where("client_event_id", "==", payload.client_event_id)
+            .stream()
         )
-    alert = (alert_doc.to_dict() or {}).get("alert", {})
+        if existing:
+            stored = existing[0].to_dict() or {}
+            sos_id = stored.get("sos_id") or existing[0].id
+            if not stored.get("notify_finished"):
+                stored = _finish_sos_notifications(
+                    sos_id=sos_id,
+                    user_id=user_id,
+                    household_id=stored.get("household_id") or "",
+                    patient_name=stored.get("patient_name") or payload.patient_name,
+                    alert_id=stored.get("alert_id") or payload.alert_id or "",
+                    alert=alert,
+                )
+            return {
+                "sos_id": sos_id,
+                "alert_id": stored.get("alert_id") or "",
+                "location": stored.get("location"),
+                "linked_caregivers": stored.get("linked_caregivers", 0),
+                "skipped": stored.get("skipped") or [],
+                "message": stored.get("message") or "SOS recorded.",
+            }
+    location_share = bool(settings.get("location_share"))
+    household_id = _patient_household_id(user_id)
+    if household_id:
+        patient_doc = _household_patient_ref(household_id, user_id).get()
+        if patient_doc.exists:
+            location_share = bool((patient_doc.to_dict() or {}).get("location_share"))
 
-    from services.notification_service import send_sos_alert
+    stored_location = None
+    if location_share and isinstance(payload.location, dict):
+        stored_location = {
+            "lat": payload.location.get("lat"),
+            "lng": payload.location.get("lng"),
+        }
 
-    members = await firestore_service.get_family_members(user_id)
-    if not members:
-        raise HTTPException(
-            409,
-            "No family contacts yet. Add at least one contact before using SOS.",
-        )
-
-    settings = _user_ref(user_id).get()
-    rate_limit_hours = (
-        (settings.to_dict() or {}).get("sos_rate_limit_hours", 2) if settings.exists else 2
-    )
+    sos_id = str(uuid.uuid4())
     now = _now()
+    db.collection("sos_events").document(sos_id).set({
+        "sos_id": sos_id,
+        "patient_id": user_id,
+        "household_id": household_id,
+        "created_by": user_id,
+        "created_at": now.isoformat(),
+        "alert_id": payload.alert_id or "",
+        "patient_name": sanitize_text_input(payload.patient_name, max_length=80),
+        "location": stored_location,
+        "client_event_id": payload.client_event_id or "",
+    })
 
-    recipients, skipped = [], []
-    for member in members:
-        last = member.get("last_notified_at")
-        if last is not None and getattr(last, "tzinfo", None) is None:
-            last = last.replace(tzinfo=UTC)
-        if last is not None and (now - last).total_seconds() < rate_limit_hours * 3600:
-            skipped.append({"member_id": member.get("member_id"),
-                            "name": member.get("name"),
-                            "reason": "rate_limited"})
-            continue
-        token = (member.get("fcm_token") or "").strip()
-        if not token:
-            skipped.append({"member_id": member.get("member_id"),
-                            "name": member.get("name"),
-                            "reason": "no_device_linked"})
-            continue
-        recipients.append({"token": token, "name": member.get("name", ""),
-                           "member_id": member.get("member_id")})
-
-    if not recipients:
-        raise HTTPException(
-            409,
-            "None of your family contacts could be reached right now "
-            f"({len(skipped)} skipped: "
-            + ", ".join(f"{s['name'] or s['member_id']} ({s['reason']})" for s in skipped)
-            + ").",
-        )
-
-    receipt = send_sos_alert(
-        recipients=recipients,
-        patient_name=sanitize_text_input(payload.patient_name, max_length=80)
-        or (alert.get("patient_name") or "A family member"),
-        drug_a=alert.get("med_a_name", ""),
-        drug_b=alert.get("med_b_name", ""),
-        severity=alert.get("severity", "major"),
-        explanation=alert.get("detail", "") or alert.get("explanation", ""),
-        interaction_id=payload.alert_id,
-    )
-
-    # Record the attempt only for members we actually tried to notify.
-    for recipient in recipients:
-        try:
-            _user_ref(user_id).collection("family_members").document(
-                recipient["member_id"]
-            ).set({"last_notified_at": now}, merge=True)
-        except Exception as exc:
-            logger.warning("Could not stamp last_notified_at: %s", exc)
-
-    audit_service.record(
-        user_id, audit_service.EVENT_SOS_SENT, subject_id=payload.alert_id,
-        detail={"sent": receipt["sent"], "failed": receipt["failed"],
-                "skipped": len(skipped)},
+    finished = _finish_sos_notifications(
+        sos_id=sos_id,
+        user_id=user_id,
+        household_id=household_id,
+        patient_name=payload.patient_name,
+        alert_id=payload.alert_id or "",
+        alert=alert,
     )
     return {
-        "sent_to": receipt["sent"],
-        "failed": receipt["failed"],
-        "skipped": skipped,
-        "total_family_members": len(members),
-        "alert_id": payload.alert_id,
-        "message": (
-            f"Alert delivered to {receipt['sent']} of {len(members)} family contact(s)."
-            + (f" {len(skipped)} skipped." if skipped else "")
-        ),
+        "sos_id": sos_id,
+        "alert_id": payload.alert_id or "",
+        "location": stored_location,
+        "linked_caregivers": finished.get("linked_caregivers", 0),
+        "skipped": finished.get("skipped") or [],
+        "message": finished.get("message") or "SOS recorded.",
     }
+
+
+def _finish_sos_notifications(
+    *,
+    sos_id: str,
+    user_id: str,
+    household_id: str,
+    patient_name: str,
+    alert_id: str,
+    alert: dict,
+) -> dict:
+    """Write missing receipts and attempt FCM. Safe to call again on retry."""
+    caregivers = _approved_caregivers(household_id, user_id)
+    from services.notification_service import send_sos_alert
+
+    now = _now()
+    recipients = []
+    skipped = []
+    sos_ref = db.collection("sos_events").document(sos_id)
+    for caregiver_uid in caregivers:
+        receipt_ref = sos_ref.collection("receipts").document(caregiver_uid)
+        tokens = _device_tokens_for(caregiver_uid)
+        if not receipt_ref.get().exists:
+            receipt_ref.set({
+                "caregiver_uid": caregiver_uid,
+                "ping_attempted_at": now.isoformat(),
+                "opened_at": None,
+            })
+        if not tokens:
+            skipped.append({"member_id": caregiver_uid, "reason": "no_device_linked"})
+            continue
+        # A receipt is the inbox row, not proof the push was attempted.
+        # Retry while notify_finished is false must still ping this caregiver.
+        for token in tokens:
+            recipients.append({
+                "token": token, "name": caregiver_uid, "member_id": caregiver_uid,
+            })
+
+    if recipients:
+        send_sos_alert(
+            recipients=recipients,
+            patient_name=sanitize_text_input(patient_name, max_length=80)
+            or (alert.get("patient_name") or "A family member"),
+            drug_a=alert.get("med_a_name", ""),
+            drug_b=alert.get("med_b_name", ""),
+            severity=alert.get("severity", "major"),
+            explanation=alert.get("detail", "") or alert.get("explanation", ""),
+            interaction_id=alert_id or sos_id,
+            sos_id=sos_id,
+        )
+
+    audit_service.record(
+        user_id, audit_service.EVENT_SOS_SENT, subject_id=sos_id,
+        detail={"caregivers": len(caregivers), "pings_attempted": len(recipients),
+                "skipped": len(skipped)},
+    )
+    if not caregivers:
+        message = "SOS recorded. No caregiver is linked."
+    else:
+        message = (
+            f"SOS recorded for {len(caregivers)} linked caregiver(s). "
+            "Open the inbox to confirm a caregiver has seen it."
+        )
+    finished = {
+        "linked_caregivers": len(caregivers),
+        "skipped": skipped,
+        "message": message,
+        "notify_finished": True,
+    }
+    sos_ref.set(finished, merge=True)
+    stored = sos_ref.get().to_dict() or {}
+    stored.update(finished)
+    return stored
+
+
+def _approved_caregivers(household_id: str, patient_uid: str) -> list[str]:
+    if not household_id or not _household_ref(household_id).get().exists:
+        return []
+    out = []
+    for doc in _household_ref(household_id).collection("members").stream():
+        data = doc.to_dict() or {}
+        uid = data.get("uid") or doc.id
+        if uid == patient_uid:
+            continue
+        if data.get("status") == "approved" and data.get("role") == "caregiver":
+            out.append(uid)
+    return out
+
+
+def _device_tokens_for(uid: str) -> list[str]:
+    tokens = []
+    for doc in _user_ref(uid).collection("devices").stream():
+        token = ((doc.to_dict() or {}).get("token") or "").strip()
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _sos_visible_to(sos_id: str, uid: str) -> dict:
+    doc = db.collection("sos_events").document(sos_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That SOS is not on file.")
+    data = doc.to_dict() or {}
+    if data.get("created_by") == uid or data.get("patient_id") == uid:
+        return data
+    receipt = (
+        db.collection("sos_events").document(sos_id)
+        .collection("receipts").document(uid).get()
+    )
+    if receipt.exists:
+        household_id = data.get("household_id") or ""
+        if household_id and _member_status(household_id, uid) == "approved":
+            return data
+    raise HTTPException(404, "That SOS is not on file.")
+
+
+def _user_household_ids(uid: str) -> list[str]:
+    data = _user_ref(uid).get().to_dict() or {}
+    ids = [hid for hid in (data.get("household_ids") or []) if hid]
+    current = data.get("household_id") or ""
+    if current and current not in ids:
+        ids.append(current)
+    return ids
+
+
+def _active_household_id(uid: str) -> str:
+    """Household used for SOS and the family screen.
+
+    Dual membership stays an open decision. Prefer the stored household_id
+    when that membership is approved. If it is unset and exactly one approved
+    household exists, use that one. If several approved households exist and
+    none is stored as current, fail closed rather than picking the first.
+    """
+    data = _user_ref(uid).get().to_dict() or {}
+    current = data.get("household_id") or ""
+    if current and _member_status(current, uid) == "approved":
+        return current
+    approved = [
+        hid for hid in _user_household_ids(uid)
+        if _member_status(hid, uid) == "approved"
+    ]
+    if len(approved) == 1:
+        return approved[0]
+    return ""
+
+
+def _patient_household_id(uid: str) -> str:
+    """Household whose caregivers receive this account's own SOS.
+
+    A caregiver membership is not used here: that would file the caregiver's
+    SOS under the patient's household. Dual membership stays undecided, so
+    more than one approved patient household with no stored household_id
+    fails closed.
+    """
+    data = _user_ref(uid).get().to_dict() or {}
+    current = data.get("household_id") or ""
+    if (
+        current
+        and _member_status(current, uid) == "approved"
+        and _member_role(current, uid) == "patient"
+    ):
+        return current
+    approved = [
+        hid for hid in _user_household_ids(uid)
+        if _member_status(hid, uid) == "approved" and _member_role(hid, uid) == "patient"
+    ]
+    if len(approved) == 1:
+        return approved[0]
+    return ""
+
+
+def _remember_household(uid: str, household_id: str) -> None:
+    ids = _user_household_ids(uid)
+    if household_id not in ids:
+        ids.append(household_id)
+    _user_ref(uid).set({"household_ids": ids}, merge=True)
+
+
+def _caregiver_opened_at(sos_id: str, household_id: str, patient_id: str) -> str | None:
+    """Earliest approved-caregiver open time for this SOS, or None.
+
+    The sender's inbox must not treat the sender's own receipt as caregiver
+    review. Only receipts that belong to an approved caregiver in the SOS
+    household count.
+    """
+    if not household_id:
+        return None
+    opened: list[str] = []
+    receipts = (
+        db.collection("sos_events").document(sos_id).collection("receipts").stream()
+    )
+    for doc in receipts:
+        uid = doc.id
+        if not uid or uid == patient_id:
+            continue
+        if _member_status(household_id, uid) != "approved":
+            continue
+        if _member_role(household_id, uid) != "caregiver":
+            continue
+        stamp = (doc.to_dict() or {}).get("opened_at")
+        if stamp:
+            opened.append(str(stamp))
+    if not opened:
+        return None
+    opened.sort()
+    return opened[0]
+
+
+def _sos_inbox_candidates(uid: str) -> dict:
+    found = {}
+    for doc in db.collection("sos_events").where("created_by", "==", uid).stream():
+        found[doc.id] = doc
+    for doc in db.collection("sos_events").where("patient_id", "==", uid).stream():
+        found[doc.id] = doc
+    for household_id in _user_household_ids(uid):
+        if _member_status(household_id, uid) != "approved":
+            continue
+        for doc in db.collection("sos_events").where("household_id", "==", household_id).stream():
+            found[doc.id] = doc
+    return found
+
+
+@app.get("/api/v1/sos/inbox")
+async def list_sos_inbox(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
+    rows = []
+    for doc in _sos_inbox_candidates(user_id).values():
+        data = doc.to_dict() or {}
+        sos_id = data.get("sos_id") or doc.id
+        try:
+            _sos_visible_to(sos_id, user_id)
+        except HTTPException:
+            continue
+        receipt = (
+            db.collection("sos_events").document(sos_id)
+            .collection("receipts").document(user_id).get()
+        )
+        household_id = str(data.get("household_id") or "")
+        patient_id = str(data.get("patient_id") or "")
+        rows.append({
+            "sos_id": sos_id,
+            "patient_id": data.get("patient_id"),
+            "created_at": data.get("created_at"),
+            "location": data.get("location"),
+            "opened_at": (receipt.to_dict() or {}).get("opened_at") if receipt.exists else None,
+            "has_receipt": receipt.exists,
+            "caregiver_opened_at": _caregiver_opened_at(sos_id, household_id, patient_id),
+        })
+    return {"events": rows, "count": len(rows)}
+
+
+@app.post("/api/v1/sos/{sos_id}/open")
+async def open_sos_inbox_row(
+    sos_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_consent(user_id, consent_service.SCOPE_SOS_CONTACTS)
+    data = _sos_visible_to(sos_id, user_id)
+    opened_at = _now().isoformat()
+    receipt_ref = (
+        db.collection("sos_events").document(sos_id)
+        .collection("receipts").document(user_id)
+    )
+    if receipt_ref.get().exists:
+        receipt_ref.set({"opened_at": opened_at}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_SOS_OPENED, subject_id=sos_id,
+        detail={"patient_id": data.get("patient_id")},
+    )
+    return {"sos_id": sos_id, "opened_at": opened_at}
+
+
+# ---------------------------------------------------------------------------
+# Household invites and caregiver reads
+# ---------------------------------------------------------------------------
+
+class InvitePayload(BaseModel):
+    role: str = Field(default="caregiver", max_length=16)
+
+
+def _household_ref(household_id: str):
+    return db.collection("households").document(household_id)
+
+
+def _invite_ref(invite_id: str):
+    return db.collection("invites").document(invite_id)
+
+
+def _member_ref(household_id: str, uid: str):
+    return _household_ref(household_id).collection("members").document(uid)
+
+
+def _household_patient_ref(household_id: str, patient_id: str):
+    return _household_ref(household_id).collection("patients").document(patient_id)
+
+
+def _ensure_household(user_id: str) -> str:
+    """Return this account's household, creating one the signer belongs to.
+
+    Creator role stays an open decision: the signer is stored as created_by
+    and as a linked patient, without a product rule about who may create.
+    """
+    user_doc = _user_ref(user_id).get()
+    existing = (user_doc.to_dict() or {}).get("household_id") if user_doc.exists else None
+    if existing and _household_ref(existing).get().exists:
+        return existing
+    household_id = str(uuid.uuid4())
+    _household_ref(household_id).set({
+        "household_id": household_id,
+        "created_by": user_id,
+        "created_at": _now().isoformat(),
+    })
+    _member_ref(household_id, user_id).set({
+        "uid": user_id,
+        "role": "patient",
+        "status": "approved",
+    })
+    _household_patient_ref(household_id, user_id).set({
+        "patient_id": user_id,
+        "linked_uid": user_id,
+        "display_name": "",
+        "location_share": False,
+    })
+    _user_ref(user_id).set({"household_id": household_id}, merge=True)
+    _remember_household(user_id, household_id)
+    return household_id
+
+
+def _member_status(household_id: str, uid: str) -> str:
+    doc = _member_ref(household_id, uid).get()
+    if not doc.exists:
+        return ""
+    return str((doc.to_dict() or {}).get("status") or "")
+
+
+def _require_approved_member(household_id: str, uid: str) -> dict:
+    household = _household_ref(household_id).get()
+    if not household.exists:
+        raise HTTPException(404, "That household is not on file.")
+    status = _member_status(household_id, uid)
+    if status != "approved":
+        raise HTTPException(403, "This invite is not approved.")
+    return household.to_dict() or {}
+
+
+def _linked_patient_uid(household_id: str, patient_id: str) -> str:
+    doc = _household_patient_ref(household_id, patient_id).get()
+    if not doc.exists:
+        # A profile id with no linked login is a dependent record. Cross-account
+        # reads stay closed until dependent consent is decided.
+        raise HTTPException(403, "This patient record has no linked login.")
+    linked = (doc.to_dict() or {}).get("linked_uid") or ""
+    if not linked:
+        raise HTTPException(403, "This patient record has no linked login.")
+    return linked
+
+
+def _member_role(household_id: str, uid: str) -> str:
+    doc = _member_ref(household_id, uid).get()
+    if not doc.exists:
+        return ""
+    return str((doc.to_dict() or {}).get("role") or "")
+
+
+def _require_caregiver_read(household_id: str, patient_id: str, reader_uid: str) -> str:
+    _require_approved_member(household_id, reader_uid)
+    linked = _linked_patient_uid(household_id, patient_id)
+    if reader_uid != linked:
+        if _member_role(household_id, reader_uid) != "caregiver":
+            raise HTTPException(403, "Only an approved caregiver can read another patient's records.")
+        _require_consent(linked, consent_service.SCOPE_CAREGIVER_SHARING)
+        _require_consent(reader_uid, consent_service.SCOPE_CAREGIVER_SHARING)
+    else:
+        _require_consent(linked, consent_service.SCOPE_MEDICATION_REVIEW)
+    return linked
+
+
+async def _profiles_for_linked_read(linked: str, reader_uid: str) -> list:
+    profiles = await firestore_service.get_profiles(linked)
+    if reader_uid != linked and len(profiles) > 1:
+        # Dependent consent is still open. Fail closed rather than guessing
+        # which nested profile belongs to the linked login.
+        raise HTTPException(
+            403, "A caregiver cannot read a patient record that has no linked login."
+        )
+    return profiles
+
+
+def _refuse_mixed_account_health(linked: str, reader_uid: str) -> None:
+    if reader_uid == linked:
+        return
+    profiles = list(_user_ref(linked).collection("profiles").stream())
+    if len(profiles) > 1:
+        raise HTTPException(
+            403, "A caregiver cannot read a patient record that has no linked login."
+        )
+
+
+@app.post("/api/v1/invites")
+async def create_invite(
+    payload: InvitePayload,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    role = payload.role if payload.role in {"caregiver", "patient"} else "caregiver"
+    household_id = _ensure_household(user_id)
+    invite_id = secrets.token_urlsafe(32)
+    _invite_ref(invite_id).set({
+        "invite_id": invite_id,
+        "household_id": household_id,
+        "role": role,
+        "created_by": user_id,
+        "status": "pending",
+        "accepted_by": "",
+    })
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=invite_id,
+        detail={"action": "invite_created", "role": role},
+    )
+    return {
+        "invite_id": invite_id,
+        "household_id": household_id,
+        "role": role,
+        "status": "pending",
+    }
+
+
+@app.get("/api/v1/invites")
+async def list_invites(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    rows = []
+    for doc in db.collection("invites").where("created_by", "==", user_id).stream():
+        data = doc.to_dict() or {}
+        rows.append({
+            "invite_id": data.get("invite_id") or doc.id,
+            "household_id": data.get("household_id"),
+            "role": data.get("role"),
+            "status": data.get("status"),
+            "accepted_by": data.get("accepted_by") or "",
+        })
+    return {"invites": rows, "count": len(rows)}
+
+
+@app.get("/api/v1/households")
+async def list_households(user_id: str = Depends(verify_firebase_token)):
+    """Memberships for the signed-in account.
+
+    Dual membership stays an open decision, so this lists every household the
+    caller belongs to instead of guessing a single current household. Caregiver
+    routing uses the approved caregiver rows. Pending and revoked rows stay
+    visible so the client can fail closed rather than invent a link.
+    """
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    rows = []
+    for household_id in _user_household_ids(user_id):
+        status = _member_status(household_id, user_id)
+        if not status:
+            continue
+        rows.append({
+            "household_id": household_id,
+            "role": _member_role(household_id, user_id),
+            "status": status,
+        })
+    return {"households": rows, "count": len(rows)}
+
+
+@app.get("/api/v1/households/current")
+async def get_current_household(user_id: str = Depends(verify_firebase_token)):
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    household_id = _active_household_id(user_id)
+    members = []
+    if household_id:
+        for doc in _household_ref(household_id).collection("members").stream():
+            data = doc.to_dict() or {}
+            members.append({
+                "uid": data.get("uid") or doc.id,
+                "role": data.get("role") or "",
+                "status": data.get("status") or "",
+            })
+    invites = (await list_invites(user_id))["invites"]
+    caregivers = [
+        row for row in members
+        if row.get("role") == "caregiver" and row.get("status") == "approved"
+    ]
+    return {
+        "household_id": household_id,
+        "members": members,
+        "caregivers": caregivers,
+        "invites": invites,
+    }
+
+
+@app.get("/api/v1/invites/{invite_id}")
+async def get_invite(
+    invite_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    doc = _invite_ref(invite_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That invite is not on file.")
+    data = doc.to_dict() or {}
+    return {
+        "invite_id": invite_id,
+        "household_id": data.get("household_id"),
+        "role": data.get("role"),
+        "status": data.get("status"),
+    }
+
+
+@app.post("/api/v1/invites/{invite_id}/accept")
+async def accept_invite(
+    invite_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    doc = _invite_ref(invite_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That invite is not on file.")
+    data = doc.to_dict() or {}
+    if data.get("status") != "pending":
+        raise HTTPException(409, "That invite is no longer open.")
+    if data.get("created_by") == user_id:
+        raise HTTPException(409, "The person who created this invite cannot accept it.")
+    household_id = data["household_id"]
+    existing = _member_ref(household_id, user_id).get()
+    if existing.exists:
+        status = str((existing.to_dict() or {}).get("status") or "")
+        if status in {"approved", "pending"}:
+            raise HTTPException(409, "This account is already a member of that household.")
+    _member_ref(household_id, user_id).set({
+        "uid": user_id,
+        "role": data.get("role") or "caregiver",
+        "status": "pending",
+        "invite_id": invite_id,
+    })
+    _invite_ref(invite_id).set({"accepted_by": user_id, "status": "accepted"}, merge=True)
+    _remember_household(user_id, household_id)
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=invite_id,
+        detail={"action": "invite_accepted"},
+    )
+    return {"invite_id": invite_id, "status": "accepted", "household_id": household_id}
+
+
+@app.post("/api/v1/invites/{invite_id}/approve")
+async def approve_invite(
+    invite_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """The person whose records would be shared must approve the link."""
+    _require_consent(user_id, consent_service.SCOPE_CAREGIVER_SHARING)
+    doc = _invite_ref(invite_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "That invite is not on file.")
+    data = doc.to_dict() or {}
+    if data.get("created_by") != user_id:
+        raise HTTPException(403, "Only the person whose records would be shared can approve.")
+    if data.get("status") != "accepted":
+        raise HTTPException(409, "That invite is not waiting for approval.")
+    accepted_by = data.get("accepted_by") or ""
+    if not accepted_by:
+        raise HTTPException(409, "That invite has not been accepted yet.")
+    household_id = data["household_id"]
+    member = _member_ref(household_id, accepted_by).get()
+    if not member.exists:
+        raise HTTPException(409, "That membership is not on file.")
+    member_status = str((member.to_dict() or {}).get("status") or "")
+    if member_status == "revoked":
+        raise HTTPException(409, "That membership was revoked.")
+    if member_status != "pending":
+        raise HTTPException(409, "That membership is not waiting for approval.")
+    _member_ref(household_id, accepted_by).set({"status": "approved"}, merge=True)
+    _invite_ref(invite_id).set({"status": "approved"}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=invite_id,
+        detail={"action": "invite_approved", "member": accepted_by},
+    )
+    return {"invite_id": invite_id, "status": "approved", "household_id": household_id}
+
+
+@app.post("/api/v1/households/{household_id}/members/{member_uid}/revoke")
+async def revoke_membership(
+    household_id: str,
+    member_uid: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    household = _household_ref(household_id).get()
+    if not household.exists:
+        raise HTTPException(404, "That household is not on file.")
+    created_by = (household.to_dict() or {}).get("created_by")
+    if user_id != created_by and user_id != member_uid:
+        raise HTTPException(403, "Only a household member can revoke this link.")
+    member = _member_ref(household_id, member_uid).get()
+    if not member.exists:
+        raise HTTPException(404, "That membership is not on file.")
+    _member_ref(household_id, member_uid).set({"status": "revoked"}, merge=True)
+    invite_id = (member.to_dict() or {}).get("invite_id") or ""
+    if invite_id:
+        _invite_ref(invite_id).set({"status": "revoked"}, merge=True)
+    audit_service.record(
+        user_id, audit_service.EVENT_MEMBERSHIP, subject_id=member_uid,
+        detail={"action": "revoked", "household_id": household_id},
+    )
+    return {"household_id": household_id, "member_uid": member_uid, "status": "revoked"}
+
+
+@app.get("/api/v1/households/{household_id}/patients")
+async def list_household_patients(
+    household_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    patients = []
+    for doc in _household_ref(household_id).collection("patients").stream():
+        data = doc.to_dict() or {}
+        linked = data.get("linked_uid") or ""
+        if user_id != linked:
+            if not linked:
+                continue
+            _require_consent(linked, consent_service.SCOPE_CAREGIVER_SHARING)
+        patients.append({
+            "patient_id": data.get("patient_id") or doc.id,
+            "linked_uid": linked,
+            "display_name": data.get("display_name") or "",
+        })
+    return {"patients": patients, "count": len(patients)}
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/medications")
+async def caregiver_list_medications(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    profiles = await _profiles_for_linked_read(linked, user_id)
+    medications = {}
+    for profile in profiles:
+        pid = profile.get("profile_id") or profile.get("id")
+        if pid:
+            medications[pid] = await firestore_service.get_medications_for_profile(linked, pid)
+    return {"patient_id": patient_id, "profiles": profiles, "medications": medications}
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/schedule")
+async def caregiver_read_schedule(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    _refuse_mixed_account_health(linked, user_id)
+    schedules = []
+    for doc in _user_ref(linked).collection("schedules").stream():
+        data = doc.to_dict() or {}
+        if data.get("date") == _today():
+            schedules.append(data)
+    return {
+        "patient_id": patient_id,
+        "schedules": schedules,
+        "schedule": schedules[0] if len(schedules) == 1 else None,
+    }
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/warnings")
+async def caregiver_read_warnings(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    _refuse_mixed_account_health(linked, user_id)
+    alerts = []
+    for doc in _user_ref(linked).collection("alerts").stream():
+        stored = doc.to_dict() or {}
+        alert = stored.get("alert") or stored
+        if alert:
+            alerts.append(alert)
+    return {
+        "patient_id": patient_id,
+        "interactions": alerts,
+        "count": len(alerts),
+    }
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/adherence")
+async def caregiver_read_adherence(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    profiles = await _profiles_for_linked_read(linked, user_id)
+    logs = []
+    for profile in profiles:
+        pid = profile.get("profile_id") or profile.get("id")
+        if pid:
+            logs.append(await get_adherence(pid, user_id=linked))
+    return {"patient_id": patient_id, "profiles": logs}
+
+
+@app.get("/api/v1/households/{household_id}/patients/{patient_id}/refills")
+async def caregiver_read_refills(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    linked = _require_caregiver_read(household_id, patient_id, user_id)
+    profiles = await _profiles_for_linked_read(linked, user_id)
+    refills = []
+    for profile in profiles:
+        pid = profile.get("profile_id") or profile.get("id")
+        if not pid:
+            continue
+        for doc in _refills_ref(linked, pid).stream():
+            refills.append(doc.to_dict() or {})
+    return {"patient_id": patient_id, "refills": refills}
+
+
+@app.patch("/api/v1/households/{household_id}/patients/{patient_id}/medications/{med_id}")
+async def caregiver_edit_medication(
+    household_id: str,
+    patient_id: str,
+    med_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    raise HTTPException(403, "A caregiver cannot edit this list unless the patient granted edit.")
+
+
+@app.post("/api/v1/households/{household_id}/patients/{patient_id}/dose-events")
+async def caregiver_log_dose(
+    household_id: str,
+    patient_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    raise HTTPException(403, "Caregiver dose logging stays closed until write tiers are decided.")
+
+
+@app.put("/api/v1/households/{household_id}/patients/{patient_id}/medications/{med_id}/refill")
+async def caregiver_edit_refill(
+    household_id: str,
+    patient_id: str,
+    med_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_approved_member(household_id, user_id)
+    raise HTTPException(403, "Caregiver refill edits stay closed until write tiers are decided.")
+
+
+# ---------------------------------------------------------------------------
+# Dose logs, refills, adherence (signed-in account)
+# ---------------------------------------------------------------------------
+
+_SCHEDULED_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SCHEDULED_TIME = re.compile(r"^\d{2}:\d{2}$")
+_CLIENT_EVENT_DOC = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+
+
+def _dose_event_doc_id(client_event_id: str) -> str:
+    if _CLIENT_EVENT_DOC.match(client_event_id):
+        return client_event_id
+    return hashlib.sha256(client_event_id.encode()).hexdigest()
+
+
+def _require_profile(user_id: str, profile_id: str) -> None:
+    if not _profile_ref(user_id, profile_id).get().exists:
+        raise HTTPException(404, "That profile is not on this account.")
+
+
+def _dose_events_ref(user_id: str, profile_id: str):
+    return _profile_ref(user_id, profile_id).collection("dose_events")
+
+
+def _refills_ref(user_id: str, profile_id: str):
+    return _profile_ref(user_id, profile_id).collection("refills")
+
+
+def _dose_event_body(data: dict) -> dict:
+    return {
+        "event_id": data.get("event_id"),
+        "profile_id": data.get("profile_id"),
+        "med_id": data.get("med_id"),
+        "scheduled_date": data.get("scheduled_date"),
+        "scheduled_time": data.get("scheduled_time"),
+        "status": data.get("status"),
+        "client_event_id": data.get("client_event_id"),
+        "actor_uid": data.get("actor_uid"),
+        "recorded_at": data.get("recorded_at"),
+    }
+
+
+@app.post("/api/v1/dose-events")
+async def log_dose_event(
+    payload: DoseEventPayload,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """Append a taken/skipped dose. Replay of the same client_event_id returns
+    the stored event, including the scheduled_date recorded at log time."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, payload.profile_id)
+    if payload.status not in {"taken", "skipped"}:
+        raise HTTPException(422, "status must be taken or skipped.")
+    if not _SCHEDULED_DATE.match(payload.scheduled_date):
+        raise HTTPException(422, "scheduled_date must be YYYY-MM-DD.")
+    if not _SCHEDULED_TIME.match(payload.scheduled_time):
+        raise HTTPException(422, "scheduled_time must be HH:MM.")
+
+    for profile in _user_ref(user_id).collection("profiles").stream():
+        existing = list(
+            _dose_events_ref(user_id, profile.id)
+            .where("client_event_id", "==", payload.client_event_id)
+            .stream()
+        )
+        if existing:
+            return _dose_event_body(existing[0].to_dict())
+
+    event_id = _dose_event_doc_id(payload.client_event_id)
+    recorded_at = _now().isoformat()
+    data = {
+        "event_id": event_id,
+        "profile_id": payload.profile_id,
+        "med_id": payload.med_id,
+        "scheduled_date": payload.scheduled_date,
+        "scheduled_time": payload.scheduled_time,
+        "status": payload.status,
+        "client_event_id": payload.client_event_id,
+        "actor_uid": user_id,
+        "recorded_at": recorded_at,
+    }
+    ref = _dose_events_ref(user_id, payload.profile_id).document(event_id)
+    stored = ref.get()
+    if stored.exists:
+        return _dose_event_body(stored.to_dict() or {})
+    try:
+        ref.create(data)
+    except Exception:
+        stored = ref.get()
+        if stored.exists:
+            return _dose_event_body(stored.to_dict() or {})
+        raise
+    audit_service.record(
+        user_id, audit_service.EVENT_DOSE_LOGGED, profile_id=payload.profile_id,
+        subject_id=event_id, detail={"status": payload.status,
+                                     "scheduled_date": payload.scheduled_date},
+    )
+    return _dose_event_body(data)
+
+
+@app.get("/api/v1/profiles/{profile_id}/adherence")
+async def get_adherence(
+    profile_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """Adherence is counted from the append-only dose log, never stored as a
+    separate score that could drift from the events."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, profile_id)
+    events = [
+        _dose_event_body(doc.to_dict() or {})
+        for doc in _dose_events_ref(user_id, profile_id).stream()
+    ]
+    events.sort(key=lambda e: (e.get("recorded_at") or "", e.get("event_id") or ""))
+    taken = sum(1 for e in events if e.get("status") == "taken")
+    skipped = sum(1 for e in events if e.get("status") == "skipped")
+    return {
+        "profile_id": profile_id,
+        "events": events,
+        "taken": taken,
+        "skipped": skipped,
+        "count": len(events),
+    }
+
+
+@app.put("/api/v1/profiles/{profile_id}/medications/{med_id}/refill")
+async def update_refill(
+    profile_id: str,
+    med_id: str,
+    payload: RefillPayload,
+    user_id: str = Depends(verify_firebase_token),
+):
+    """Typed remaining count. Scan capture stays an open decision."""
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, profile_id)
+    if not _medications_ref(user_id, profile_id).document(med_id).get().exists:
+        raise HTTPException(404, "That medicine is not on this profile.")
+    data = {
+        "med_id": med_id,
+        "remaining_count": payload.remaining_count,
+        "updated_by": user_id,
+        "updated_at": _now().isoformat(),
+    }
+    _refills_ref(user_id, profile_id).document(med_id).set(data)
+    audit_service.record(
+        user_id, audit_service.EVENT_REFILL_UPDATED, profile_id=profile_id,
+        subject_id=med_id, detail={"remaining_count": payload.remaining_count},
+    )
+    return data
+
+
+@app.get("/api/v1/profiles/{profile_id}/medications/{med_id}/refill")
+async def get_refill(
+    profile_id: str,
+    med_id: str,
+    user_id: str = Depends(verify_firebase_token),
+):
+    _require_consent(user_id, consent_service.SCOPE_MEDICATION_REVIEW)
+    _require_profile(user_id, profile_id)
+    doc = _refills_ref(user_id, profile_id).document(med_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "No refill count is on file for that medicine.")
+    return doc.to_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -1257,6 +2197,7 @@ async def get_user_settings(user_id: str = Depends(verify_firebase_token)):
         "sos_rate_limit_hours": data.get("sos_rate_limit_hours", 2),
         "language": data.get("language", "en"),
         "preferred_contact": data.get("preferred_contact", "whatsapp"),
+        "location_share": bool(data.get("location_share", False)),
         "consent": data.get("consent", {}),
         "supported_languages": SUPPORTED_LANGUAGES,
     }
@@ -1267,16 +2208,31 @@ async def update_user_settings(
     payload: SettingsPayload,
     user_id: str = Depends(verify_firebase_token),
 ):
-    language = payload.language if payload.language in SUPPORTED_LANGUAGES else "en"
-    _user_ref(user_id).set({
-        "sos_rate_limit_hours": payload.sos_rate_limit_hours,
-        "language": language,
-        "preferred_contact": payload.preferred_contact,
-    }, merge=True)
+    current = (_user_ref(user_id).get().to_dict() or {})
+    updates = {}
+    if payload.sos_rate_limit_hours is not None:
+        updates["sos_rate_limit_hours"] = payload.sos_rate_limit_hours
+    if payload.language is not None:
+        updates["language"] = (
+            payload.language if payload.language in SUPPORTED_LANGUAGES else "en"
+        )
+    if payload.preferred_contact is not None:
+        updates["preferred_contact"] = payload.preferred_contact
+    if payload.location_share is not None:
+        updates["location_share"] = payload.location_share
+    if updates:
+        _user_ref(user_id).set(updates, merge=True)
+    household_id = (_user_ref(user_id).get().to_dict() or {}).get("household_id")
+    if household_id and "location_share" in updates:
+        _household_patient_ref(household_id, user_id).set(
+            {"location_share": updates["location_share"]}, merge=True
+        )
+    stored = (_user_ref(user_id).get().to_dict() or current)
     return {
-        "sos_rate_limit_hours": payload.sos_rate_limit_hours,
-        "language": language,
-        "preferred_contact": payload.preferred_contact,
+        "sos_rate_limit_hours": stored.get("sos_rate_limit_hours", 2),
+        "language": stored.get("language", "en"),
+        "preferred_contact": stored.get("preferred_contact", "whatsapp"),
+        "location_share": bool(stored.get("location_share", False)),
     }
 
 
@@ -1354,11 +2310,29 @@ async def export_user_data(
         ) from exc
 
     profiles = await firestore_service.get_profiles(user_id)
+    household_id = (_user_ref(user_id).get().to_dict() or {}).get("household_id") or ""
+    household = {"household_id": household_id, "members": [], "patients": []}
+    if household_id and _household_ref(household_id).get().exists:
+        household["members"] = [
+            doc.to_dict() or {}
+            for doc in _household_ref(household_id).collection("members").stream()
+        ]
+        household["patients"] = [
+            doc.to_dict() or {}
+            for doc in _household_ref(household_id).collection("patients").stream()
+        ]
     payload = {
         "exported_at": _now().isoformat(),
         "user_id": user_id,
         "profiles": profiles,
         "medications": {},
+        "dose_events": {},
+        "refills": {},
+        "sos_events": [
+            doc.to_dict() or {}
+            for doc in db.collection("sos_events").where("created_by", "==", user_id).stream()
+        ],
+        "household": household,
         "settings": ( _user_ref(user_id).get().to_dict() or {}),
         "audit_trail": {
             "entries": entries,
@@ -1375,6 +2349,14 @@ async def export_user_data(
         pid = profile.get("profile_id") or profile.get("id")
         if pid:
             payload["medications"][pid] = _fetch_medications(user_id, pid)
+            payload["dose_events"][pid] = [
+                _dose_event_body(doc.to_dict() or {})
+                for doc in _dose_events_ref(user_id, pid).stream()
+            ]
+            payload["refills"][pid] = [
+                doc.to_dict() or {}
+                for doc in _refills_ref(user_id, pid).stream()
+            ]
     audit_service.record(user_id, audit_service.EVENT_EXPORT)
     return payload
 
@@ -1393,7 +2375,7 @@ _USER_SUBCOLLECTIONS = (
 #: Subcollections hanging off users/{uid}/profiles/{pid}. Deleting the profile
 #: document does NOT delete these - in Firestore a subcollection outlives its
 #: parent document, so the medicines of a "deleted" household stayed readable.
-_PROFILE_SUBCOLLECTIONS = ("medications", "allergies")
+_PROFILE_SUBCOLLECTIONS = ("medications", "allergies", "dose_events", "refills")
 
 
 def _delete_all(collection_ref) -> int:
@@ -1427,6 +2409,53 @@ def _erase_everything(user_id: str) -> dict[str, int]:
         index_removed += 1
     deleted["device_index"] = index_removed
 
+    sos_removed = 0
+    for doc in db.collection("sos_events").where("created_by", "==", user_id).stream():
+        _delete_all(doc.reference.collection("receipts"))
+        doc.reference.delete()
+        sos_removed += 1
+    deleted["sos_events"] = sos_removed
+
+    household_links = 0
+    invites_removed = 0
+    household_ids = set(_user_household_ids(user_id))
+    for doc in db.collection("households").stream():
+        household_ids.add(doc.id)
+    for household_id in household_ids:
+        household = _household_ref(household_id).get()
+        if not household.exists:
+            continue
+        created_by = (household.to_dict() or {}).get("created_by")
+        member = _member_ref(household_id, user_id).get()
+        if created_by == user_id:
+            for other in _household_ref(household_id).collection("members").stream():
+                other.reference.delete()
+                household_links += 1
+            household_links += _delete_all(
+                _household_ref(household_id).collection("patients")
+            )
+            household.reference.delete()
+            household_links += 1
+            for invite in db.collection("invites").where("household_id", "==", household_id).stream():
+                invite.reference.delete()
+                invites_removed += 1
+        elif member.exists:
+            member.reference.delete()
+            household_links += 1
+        for sos in db.collection("sos_events").where("household_id", "==", household_id).stream():
+            receipt = sos.reference.collection("receipts").document(user_id)
+            if receipt.get().exists:
+                receipt.delete()
+                household_links += 1
+    for invite in db.collection("invites").where("created_by", "==", user_id).stream():
+        invite.reference.delete()
+        invites_removed += 1
+    for invite in db.collection("invites").where("accepted_by", "==", user_id).stream():
+        invite.reference.set({"accepted_by": "", "status": "revoked"}, merge=True)
+        invites_removed += 1
+    deleted["household_links"] = household_links
+    deleted["invites"] = invites_removed
+
     # The user document itself keeps only the tombstone and the withdrawn
     # consent; every other field is health-adjacent settings and goes.
     _user_ref(user_id).set({
@@ -1451,6 +2480,24 @@ def _remaining_health_data(user_id: str) -> dict[str, int]:
     n = len(list(db.collection("device_index").where("user_id", "==", user_id).stream()))
     if n:
         left["device_index"] = n
+    sos_left = len(list(db.collection("sos_events").where("created_by", "==", user_id).stream()))
+    if sos_left:
+        left["sos_events"] = sos_left
+    household_left = 0
+    for doc in db.collection("households").stream():
+        data = doc.to_dict() or {}
+        if data.get("created_by") == user_id:
+            household_left += 1
+        if _member_ref(doc.id, user_id).get().exists:
+            household_left += 1
+        if _household_patient_ref(doc.id, user_id).get().exists:
+            household_left += 1
+    if household_left:
+        left["household_links"] = household_left
+    invites_left = len(list(db.collection("invites").where("created_by", "==", user_id).stream()))
+    invites_left += len(list(db.collection("invites").where("accepted_by", "==", user_id).stream()))
+    if invites_left:
+        left["invites"] = invites_left
     return left
 
 
@@ -1495,7 +2542,8 @@ async def delete_user_data(
         "deleted_documents": sum(deleted.values()),
         "by_store": deleted,
         "stores_checked": sorted(_USER_SUBCOLLECTIONS + _PROFILE_SUBCOLLECTIONS
-                                 + ("device_index",)),
+                                 + ("device_index", "sos_events",
+                                    "household_links", "invites")),
         "audit_trail_retained": True,
         "message": "All health data erased.",
     }
